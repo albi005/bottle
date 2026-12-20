@@ -239,7 +239,19 @@ class BottleGattClient private constructor(
         request: Req,
         responseAdapter: ProtoAdapter<Resp>,
         timeout: Duration = RPC_TIMEOUT,
-    ): Resp = rpcMutex.withLock {
+    ): Resp = rpcOrNull(request, responseAdapter, timeout)
+        ?: throw BleException.ProtocolError("Cap returned empty body for ${responseAdapter.typeUrl}")
+
+    /**
+     * Executes a protobuf RPC over NUS. Returns `null` if the cap replies with
+     * `RESPONSE_CODE_SUCCESS` and an omitted/empty `body` (e.g., log query with 0 new items).
+     */
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun <Req : Message<Req, *>, Resp : Message<Resp, *>> rpcOrNull(
+        request: Req,
+        responseAdapter: ProtoAdapter<Resp>,
+        timeout: Duration = RPC_TIMEOUT,
+    ): Resp? = rpcMutex.withLock {
         ensureConnected()
         val requestId = requestIdCounter.getAndIncrement()
         val payload = CapBleRequest(
@@ -285,8 +297,7 @@ class BottleGattClient private constructor(
                         "Cap returned ${response.code} for requestId=$requestId"
                     )
                 }
-                val body = response.body
-                    ?: throw BleException.ProtocolError("Cap returned empty body for requestId=$requestId")
+                val body = response.body ?: return@supervisorScope null
                 try {
                     body.unpack(responseAdapter)
                 } catch (t: Throwable) {
@@ -364,7 +375,7 @@ class BottleGattClient private constructor(
         var totalFetched = 0
 
         while (true) {
-            val response = rpc(
+            val response = rpcOrNull(
                 request = buildRequest(
                     CapLogQuery(
                         fromTimestamp = cursor,
@@ -373,7 +384,7 @@ class BottleGattClient private constructor(
                     )
                 ),
                 responseAdapter = responseAdapter,
-            )
+            ) ?: break
 
             val items = extractItems(response)
             if (items.isEmpty()) break

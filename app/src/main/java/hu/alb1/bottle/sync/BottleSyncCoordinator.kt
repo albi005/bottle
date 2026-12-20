@@ -271,8 +271,8 @@ class BottleSyncCoordinator(
             client.close()
             return
         }
-        // Drop radio duty cycle while parked in the idle keep-alive pool.
-        client.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER)
+        // Balanced interval while parked: low overhead for 90s yet wakes in <50ms on app return.
+        client.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
         val session = WarmSession(client)
         val previous = sessionMutex.withLock {
             val prev = warmSessions.put(bleName, session)
@@ -351,6 +351,7 @@ class BottleSyncCoordinator(
                         bleName = bleName,
                         baseBottle = initialBottle,
                         client = warmClient,
+                        isWarmReuse = true,
                         isBackground = isBackground,
                         keepAliveAfter = !isBackground,
                     )
@@ -392,6 +393,7 @@ class BottleSyncCoordinator(
                     bleName = bleName,
                     baseBottle = initialBottle,
                     client = freshClient,
+                    isWarmReuse = false,
                     isBackground = isBackground,
                     keepAliveAfter = !isBackground,
                 )
@@ -455,6 +457,7 @@ class BottleSyncCoordinator(
         bleName: String,
         baseBottle: BottleEntity,
         client: BottleGattClient,
+        isWarmReuse: Boolean,
         isBackground: Boolean,
         keepAliveAfter: Boolean,
     ): BleSyncData {
@@ -463,10 +466,10 @@ class BottleSyncCoordinator(
             setStage(bleName, BottleSyncStage.ReadingInfo)
 
             val battery = client.readBatteryPercent()
-            val firmware = client.readFirmwareRevision()
-            val serial = client.readSerialNumber() ?: baseBottle.serialHex
-            val tofSettings = client.getTofSettings()
-            val tofState = client.getTofState()
+            val needsStaticMetadata = !isWarmReuse || baseBottle.firmwareRevision == null || baseBottle.serialHex == null
+            val firmware = if (needsStaticMetadata) client.readFirmwareRevision() else null
+            val serial = if (needsStaticMetadata) client.readSerialNumber() else null
+            val tofSettings = if (needsStaticMetadata) client.getTofSettings() else null
 
             val detectedSizeMl = tofSettings?.bottleSizeInMilliliter
                 ?.takeIf { it > 0 }
@@ -474,11 +477,10 @@ class BottleSyncCoordinator(
 
             var updatedBottle = baseBottle.copy(
                 lastMacAddress = client.deviceAddress,
-                serialHex = serial,
+                serialHex = serial ?: baseBottle.serialHex,
                 batteryPercent = battery ?: baseBottle.batteryPercent,
                 firmwareRevision = firmware ?: baseBottle.firmwareRevision,
                 bottleSizeMl = detectedSizeMl,
-                lastDistanceMm = tofState?.distanceInMillimeter ?: baseBottle.lastDistanceMm,
                 lastSeenEpochSec = Instant.now().epochSecond,
             )
             bottleDao.upsert(updatedBottle)
