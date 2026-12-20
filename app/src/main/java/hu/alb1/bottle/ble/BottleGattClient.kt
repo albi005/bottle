@@ -50,6 +50,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -673,6 +674,33 @@ class BottleGattClient private constructor(
             context: Context,
             device: BluetoothDevice,
             timeout: Duration = CONNECT_TIMEOUT,
+            maxAttempts: Int = 3,
+        ): BottleGattClient {
+            var lastError: Throwable? = null
+            for (attempt in 1..maxAttempts) {
+                if (attempt > 1) {
+                    delay(350L * attempt)
+                }
+                try {
+                    return connectOnce(context, device, timeout)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (be: BleException.ConnectionFailed) {
+                    lastError = be
+                    Log.w(TAG, "connectGatt attempt $attempt/$maxAttempts failed (${be.status}); retrying")
+                } catch (te: BleException.Timeout) {
+                    lastError = te
+                    Log.w(TAG, "connectGatt attempt $attempt/$maxAttempts timed out; retrying")
+                }
+            }
+            throw lastError ?: BleException.ConnectionFailed(GattStatus(BluetoothGatt.GATT_FAILURE))
+        }
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        private suspend fun connectOnce(
+            context: Context,
+            device: BluetoothDevice,
+            timeout: Duration,
         ): BottleGattClient {
             val callback = InternalCallback()
             val gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {

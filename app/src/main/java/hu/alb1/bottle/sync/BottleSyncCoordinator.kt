@@ -380,6 +380,8 @@ class BottleSyncCoordinator(
                         setStage(bleName, BottleSyncStage.Failed("Bottle not found nearby", isTransient = true))
                         return SyncOutcome.NotFound
                     }
+                    // Brief settle after stopScan avoids transient GATT 133/147 on Android BT stacks.
+                    delay(150)
                     scanned.device
                 }
 

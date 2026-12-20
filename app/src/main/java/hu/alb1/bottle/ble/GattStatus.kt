@@ -23,6 +23,7 @@ value class GattStatus(val code: Int) {
         BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH -> "GATT_INVALID_ATTRIBUTE_LENGTH(13)"
         BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION -> "GATT_INSUFFICIENT_ENCRYPTION(15)"
         BluetoothGatt.GATT_CONNECTION_CONGESTED -> "GATT_CONNECTION_CONGESTED(143)"
+        0x93 -> "GATT_CONNECTION_TIMEOUT(147)"
         0x85 -> "GATT_ERROR(133)"
         BluetoothGatt.GATT_FAILURE -> "GATT_FAILURE(257)"
         else -> "GATT_STATUS($code)"
