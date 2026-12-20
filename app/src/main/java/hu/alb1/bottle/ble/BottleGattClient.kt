@@ -146,6 +146,11 @@ class BottleGattClient private constructor(
     private val requestIdCounter = AtomicInteger(1)
 
     val connectionState: StateFlow<GattConnectionState> = callback.connectionState.asStateFlow()
+    private val _currentActivity = MutableStateFlow<String?>(null)
+    val currentActivity: StateFlow<String?> = _currentActivity.asStateFlow()
+    @Volatile
+    var negotiatedMtu: Int = 23
+        private set
     val deviceAddress: String get() = gatt.device.address
     val isConnected: Boolean
         get() = !closed.get() && callback.connectionState.value == GattConnectionState.CONNECTED
@@ -167,9 +172,12 @@ class BottleGattClient private constructor(
         runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
 
         // Negotiate MTU > 182 bytes so multi-entry CapBleResponse protobufs fit in a single packet.
+        _currentActivity.value = "MTU…"
         runCatching { requestMtu(TARGET_MTU) }
+            .onSuccess { negotiatedMtu = it }
             .onFailure { Log.w(TAG, "MTU request skipped/failed: ${it.message}") }
 
+        _currentActivity.value = "Services…"
         discoverServices()
 
         val nus = gatt.getService(BleIdentifiers.NORDIC_UART_SERVICE)
@@ -179,7 +187,9 @@ class BottleGattClient private constructor(
         txChar = nus.getCharacteristic(BleIdentifiers.UART_TX_CHAR)
             ?: throw BleException.ProtocolError("NUS TX characteristic not found")
 
+        _currentActivity.value = "CCCD…"
         enableNotifications(txChar)
+        _currentActivity.value = null
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -257,34 +267,40 @@ class BottleGattClient private constructor(
         }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    suspend fun readBatteryPercent(): Int? = runCatching {
-        readCharacteristic(BleIdentifiers.BATTERY_SERVICE, BleIdentifiers.BATTERY_LEVEL_CHAR)
-            ?.firstOrNull()
-            ?.toInt()
-            ?.and(0xFF)
-    }.onFailure {
-        Log.w(TAG, "Failed to read battery level: ${it.message}")
-    }.getOrNull()
+    suspend fun readBatteryPercent(): Int? = withActivity("Read Batt") {
+        runCatching {
+            readCharacteristic(BleIdentifiers.BATTERY_SERVICE, BleIdentifiers.BATTERY_LEVEL_CHAR)
+                ?.firstOrNull()
+                ?.toInt()
+                ?.and(0xFF)
+        }.onFailure {
+            Log.w(TAG, "Failed to read battery level: ${it.message}")
+        }.getOrNull()
+    }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    suspend fun readFirmwareRevision(): String? = runCatching {
-        readCharacteristic(BleIdentifiers.DEVICE_INFORMATION_SERVICE, BleIdentifiers.FIRMWARE_REVISION_CHAR)
-            ?.toString(Charsets.UTF_8)
-            ?.trim('\u0000', ' ', '\r', '\n')
-            ?.takeIf { it.isNotEmpty() }
-    }.onFailure {
-        Log.w(TAG, "Failed to read firmware revision: ${it.message}")
-    }.getOrNull()
+    suspend fun readFirmwareRevision(): String? = withActivity("Read FW") {
+        runCatching {
+            readCharacteristic(BleIdentifiers.DEVICE_INFORMATION_SERVICE, BleIdentifiers.FIRMWARE_REVISION_CHAR)
+                ?.toString(Charsets.UTF_8)
+                ?.trim('\u0000', ' ', '\r', '\n')
+                ?.takeIf { it.isNotEmpty() }
+        }.onFailure {
+            Log.w(TAG, "Failed to read firmware revision: ${it.message}")
+        }.getOrNull()
+    }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    suspend fun readSerialNumber(): String? = runCatching {
-        readCharacteristic(BleIdentifiers.DEVICE_INFORMATION_SERVICE, BleIdentifiers.SERIAL_NUMBER_CHAR)
-            ?.toString(Charsets.UTF_8)
-            ?.trim('\u0000', ' ', '\r', '\n')
-            ?.takeIf { it.isNotEmpty() }
-    }.onFailure {
-        Log.w(TAG, "Failed to read serial number: ${it.message}")
-    }.getOrNull()
+    suspend fun readSerialNumber(): String? = withActivity("Read SN") {
+        runCatching {
+            readCharacteristic(BleIdentifiers.DEVICE_INFORMATION_SERVICE, BleIdentifiers.SERIAL_NUMBER_CHAR)
+                ?.toString(Charsets.UTF_8)
+                ?.trim('\u0000', ' ', '\r', '\n')
+                ?.takeIf { it.isNotEmpty() }
+        }.onFailure {
+            Log.w(TAG, "Failed to read serial number: ${it.message}")
+        }.getOrNull()
+    }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     suspend fun <Req : Message<Req, *>, Resp : Message<Resp, *>> rpc(
@@ -336,7 +352,7 @@ class BottleGattClient private constructor(
     private suspend fun <Req : Message<Req, *>> sendRawRpcLocked(
         request: Req,
         timeout: Duration,
-    ): CapBleResponse {
+    ): CapBleResponse = withActivity(shortRpcLabel(request.javaClass.simpleName)) {
         ensureConnected()
         val requestId = requestIdCounter.getAndIncrement()
         val payload = CapBleRequest(
@@ -345,7 +361,7 @@ class BottleGattClient private constructor(
         ).encode()
 
         val responseDeferred = CompletableDeferred<CapBleResponse>()
-        return supervisorScope {
+        supervisorScope {
             // UNDISPATCHED guarantees txNotifications is subscribed before writeRx() transmits.
             val collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
@@ -382,6 +398,42 @@ class BottleGattClient private constructor(
                 disconnectJob.cancel()
             }
         }
+    }
+
+    private suspend inline fun <T> withActivity(label: String, block: () -> T): T {
+        val previous = _currentActivity.value
+        _currentActivity.value = label
+        return try {
+            block()
+        } finally {
+            _currentActivity.value = previous
+        }
+    }
+
+    private fun shortRpcLabel(simpleName: String): String = when (simpleName) {
+        "RequestGetCapTofLog" -> "RX ToF"
+        "RequestGetCapStateLog" -> "RX State"
+        "RequestGetCapActivationLog" -> "RX UV Log"
+        "RequestGetCapFaultLog" -> "RX Faults"
+        "RequestGetActivationCapAdcLog" -> "RX ADC UV"
+        "RequestGetChargingCapAdcLog" -> "RX ADC Chg"
+        "RequestGetCapTofState" -> "Measure ToF"
+        "RequestGetCapTofSettings" -> "RX ToF Cfg"
+        "RequestGetCapUiState" -> "RX State"
+        "RequestSetCapUvActivate" -> "TX UV"
+        "RequestSetCapPowerSavingMode" -> "TX Power"
+        "RequestGetCapTimeSettings" -> "RX Clock"
+        "RequestSetCapTimeSettings" -> "TX Clock"
+        "RequestGetCapHydroReminderSettings" -> "RX Remind"
+        "RequestSetCapHydroReminderSettings" -> "TX Remind"
+        "RequestGetCapDoNotDisturbSettings" -> "RX DND"
+        "RequestSetCapDoNotDisturbSettings" -> "TX DND"
+        "RequestGetCapHallEffectSensorState" -> "RX Hall"
+        "RequestGetCapBottleSensorState" -> "RX Bottle"
+        "RequestGetCapSipSensorState" -> "RX Sip"
+        "RequestGetCapAmbientLightSensorState" -> "RX ALS"
+        "RequestGetCapAccelerometerState" -> "RX Accel"
+        else -> simpleName.removePrefix("Request").take(12)
     }
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
@@ -689,6 +741,7 @@ class BottleGattClient private constructor(
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        _currentActivity.value = null
         callback.failAllPending(BleException.Disconnected(GattStatus(BluetoothGatt.GATT_SUCCESS)))
         runCatching { gatt.disconnect() }
         runCatching { gatt.close() }

@@ -131,6 +131,12 @@ class BottleSyncCoordinator(
     private val _controlActionStatus = MutableStateFlow<Map<String, String>>(emptyMap())
     val controlActionStatus: StateFlow<Map<String, String>> = _controlActionStatus.asStateFlow()
 
+    private val _bleActivity = MutableStateFlow<Map<String, String>>(emptyMap())
+    val bleActivity: StateFlow<Map<String, String>> = _bleActivity.asStateFlow()
+
+    private val _negotiatedMtus = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val negotiatedMtus: StateFlow<Map<String, Int>> = _negotiatedMtus.asStateFlow()
+
     private class WarmSession(
         val client: BottleGattClient,
         var idleCloseJob: Job? = null,
@@ -196,6 +202,8 @@ class BottleSyncCoordinator(
         _capSettings.update { it - bleName }
         _capSensors.update { it - bleName }
         _controlActionStatus.update { it - bleName }
+        _bleActivity.update { it - bleName }
+        _negotiatedMtus.update { it - bleName }
         backgroundBleScanManager.syncRegistration()
     }
 
@@ -288,31 +296,33 @@ class BottleSyncCoordinator(
 
         _controlActionStatus.update { it + (bleName to actionLabel) }
         try {
-            var client = takeWarmClient(bleName)
+            val warm = takeWarmClient(bleName)
             var result: Result<T>? = null
-            if (client != null) {
+            if (warm != null) {
                 try {
-                    val value = block(client)
-                    parkWarmClient(bleName, client)
+                    val value = runWithActivityMirror(bleName, warm) { block(warm) }
+                    parkWarmClient(bleName, warm)
                     result = Result.success(value)
                 } catch (_: BleException.Disconnected) {
-                    client.close()
-                    client = null
+                    warm.close()
                 }
             }
 
             if (result == null) {
+                setBleActivity(bleName, "Scanning…")
                 val scanned = bleScanner.findBottle(
                     targetBleName = bleName,
                     timeout = 15.seconds,
                     profile = ScanProfile.LOW_LATENCY,
                 ) ?: return@withContext Result.failure(BleException.Timeout("findBottle($bleName)"))
                 delay(150)
+                setBleActivity(bleName, "Connecting…")
                 val fresh = BottleGattClient.connect(appContext, scanned.device)
                 _connectedBottles.update { it + bleName }
+                _negotiatedMtus.update { it + (bleName to fresh.negotiatedMtu) }
                 var parked = false
                 try {
-                    val value = block(fresh)
+                    val value = runWithActivityMirror(bleName, fresh) { block(fresh) }
                     if (fresh.isConnected) {
                         parked = true
                         parkWarmClient(bleName, fresh)
@@ -333,6 +343,7 @@ class BottleSyncCoordinator(
             Log.w(TAG, "Interactive action '$actionLabel' failed for $bleName: ${t.message}")
             Result.failure(t)
         } finally {
+            setBleActivity(bleName, null)
             _controlActionStatus.update { it - bleName }
         }
     }
@@ -570,6 +581,7 @@ class BottleSyncCoordinator(
                     knownDevice
                 } else {
                     setStage(bleName, BottleSyncStage.Scanning)
+                    setBleActivity(bleName, "Scanning…")
                     val scanned: ScannedBottle? = if (isBackground) {
                         bleScanner.findBottleBackground(bleName)
                     } else {
@@ -580,6 +592,7 @@ class BottleSyncCoordinator(
                         )
                     }
                     if (scanned == null) {
+                        setBleActivity(bleName, null)
                         setStage(bleName, BottleSyncStage.Failed("Bottle not found nearby", isTransient = true))
                         return SyncOutcome.NotFound
                     }
@@ -589,8 +602,10 @@ class BottleSyncCoordinator(
                 }
 
                 setStage(bleName, BottleSyncStage.Connecting)
+                setBleActivity(bleName, "Connecting…")
                 val freshClient = BottleGattClient.connect(appContext, targetDevice)
                 _connectedBottles.update { it + bleName }
+                _negotiatedMtus.update { it + (bleName to freshClient.negotiatedMtu) }
                 bleResult = executeBleExchange(
                     bleName = bleName,
                     baseBottle = initialBottle,
@@ -627,9 +642,11 @@ class BottleSyncCoordinator(
                 healthSyncResult = bleResult.healthSyncResult,
             )
         } catch (ce: CancellationException) {
+            setBleActivity(bleName, null)
             setStage(bleName, BottleSyncStage.Idle)
             throw ce
         } catch (be: BleException) {
+            setBleActivity(bleName, null)
             val isTransient = be !is BleException.MissingPermission
             val msg = be.message ?: be.javaClass.simpleName
             Log.w(TAG, "BLE sync failed for $bleName: $msg")
@@ -640,6 +657,7 @@ class BottleSyncCoordinator(
                 else -> SyncOutcome.Failed(msg, isTransient)
             }
         } catch (t: Throwable) {
+            setBleActivity(bleName, null)
             val msg = t.message ?: t.javaClass.simpleName
             Log.e(TAG, "Unexpected sync error for $bleName", t)
             setStage(bleName, BottleSyncStage.Failed(msg, isTransient = true))
@@ -662,7 +680,7 @@ class BottleSyncCoordinator(
         isWarmReuse: Boolean,
         isBackground: Boolean,
         keepAliveAfter: Boolean,
-    ): BleSyncData {
+    ): BleSyncData = runWithActivityMirror(bleName, client) {
         var keepOpen = false
         try {
             setStage(bleName, BottleSyncStage.ReadingInfo)
@@ -710,6 +728,7 @@ class BottleSyncCoordinator(
 
             // 2) Push hydration to Health Connect immediately (don't block on debug log backfill!)
             setStage(bleName, BottleSyncStage.SyncingHealthConnect)
+            setBleActivity(bleName, "Syncing HC…")
             val allLogs = tofLogDao.getAllForBottle(bleName)
             val algo = TofAlgorithm.forBottleSize(updatedBottle.bottleSizeMl)
             val sips = algo.processLogs(allLogs)
@@ -718,6 +737,7 @@ class BottleSyncCoordinator(
                 sips = sips,
                 isBackground = isBackground,
             )
+            setBleActivity(bleName, null)
             updatedBottle = updatedBottle.copy(
                 lastDistanceMm = allLogs.lastOrNull()?.distanceInMillimeter ?: updatedBottle.lastDistanceMm,
             )
@@ -747,7 +767,7 @@ class BottleSyncCoordinator(
                 parkWarmClient(bleName, client)
             }
 
-            return BleSyncData(
+            BleSyncData(
                 bottle = updatedBottle,
                 fetchedTofLogs = fetchedTof,
                 fetchedDebugLogs = fetchedDebug,
@@ -760,6 +780,30 @@ class BottleSyncCoordinator(
                     _connectedBottles.value = warmSessions.keys.toSet()
                 }
             }
+        }
+    }
+
+    private suspend fun <T> runWithActivityMirror(
+        bleName: String,
+        client: BottleGattClient,
+        block: suspend () -> T,
+    ): T = coroutineScope {
+        val mirrorJob = launch {
+            client.currentActivity.collect { label ->
+                setBleActivity(bleName, label)
+            }
+        }
+        try {
+            block()
+        } finally {
+            mirrorJob.cancel()
+            setBleActivity(bleName, null)
+        }
+    }
+
+    private fun setBleActivity(bleName: String, label: String?) {
+        _bleActivity.update { map ->
+            if (label == null) map - bleName else map + (bleName to label)
         }
     }
 

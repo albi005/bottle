@@ -97,6 +97,8 @@ data class MainUiState(
     val capSettings: Map<String, CapSettingsSnapshot> = emptyMap(),
     val capSensors: Map<String, CapSensorSnapshot> = emptyMap(),
     val controlStatus: Map<String, String> = emptyMap(),
+    val bleActivity: Map<String, String> = emptyMap(),
+    val negotiatedMtus: Map<String, Int> = emptyMap(),
     val stats: BottleDashboardStats = BottleDashboardStats(),
     val selectedDebugCategory: DebugLogCategory? = null,
     val discovery: DiscoveryUiState = DiscoveryUiState(),
@@ -229,12 +231,20 @@ class MainViewModel(
         ControlSlice(settings, sensors, status, debugCat, banner)
     }
 
+    private val bleLiveSliceFlow = combine(
+        container.syncCoordinator.bleActivity,
+        container.syncCoordinator.negotiatedMtus,
+    ) { activity, mtus ->
+        activity to mtus
+    }
+
     val uiState: StateFlow<MainUiState> = combine(
         systemSliceFlow,
         bottleSliceFlow,
         controlSliceFlow,
+        bleLiveSliceFlow,
         discoveryState,
-    ) { sys, bottle, ctrl, discovery ->
+    ) { sys, bottle, ctrl, (bleAct, mtus), discovery ->
         MainUiState(
             hasBlePermissions = sys.blePerms,
             isBluetoothEnabled = sys.btEnabled,
@@ -248,6 +258,8 @@ class MainViewModel(
             capSettings = ctrl.capSettings,
             capSensors = ctrl.capSensors,
             controlStatus = ctrl.controlStatus,
+            bleActivity = bleAct,
+            negotiatedMtus = mtus,
             stats = bottle.stats,
             selectedDebugCategory = ctrl.debugCat,
             discovery = discovery,
