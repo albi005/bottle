@@ -11,9 +11,12 @@ import android.content.pm.PackageManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
+import hu.alb1.bottle.ble.BackgroundBleScanManager
 import hu.alb1.bottle.ble.BleException
 import hu.alb1.bottle.ble.BleScanner
 import hu.alb1.bottle.ble.BottleGattClient
+import hu.alb1.bottle.ble.CapSensorSnapshot
+import hu.alb1.bottle.ble.CapSettingsSnapshot
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.ble.ScanProfile
 import hu.alb1.bottle.ble.ScannedBottle
@@ -29,8 +32,13 @@ import hu.alb1.bottle.health.HealthConnectSyncer
 import hu.alb1.bottle.health.HealthSyncResult
 import hu.alb1.bottle.proto.CapActivationLog
 import hu.alb1.bottle.proto.CapAdcLog
+import hu.alb1.bottle.proto.CapDoNotDisturbSettings
+import hu.alb1.bottle.proto.CapEnumUvActivationMode
 import hu.alb1.bottle.proto.CapFaultLog
+import hu.alb1.bottle.proto.CapHydroReminderSettings
+import hu.alb1.bottle.proto.CapPowerSavingMode
 import hu.alb1.bottle.proto.CapStateLog
+import hu.alb1.bottle.proto.CapTofState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -96,6 +104,7 @@ class BottleSyncCoordinator(
     private val appContext: Context,
     private val appScope: CoroutineScope,
     private val bleScanner: BleScanner,
+    private val backgroundBleScanManager: BackgroundBleScanManager,
     private val bottleDao: BottleDao,
     private val tofLogDao: TofLogDao,
     private val debugLogDao: DebugLogDao,
@@ -112,6 +121,15 @@ class BottleSyncCoordinator(
 
     private val _connectedBottles = MutableStateFlow<Set<String>>(emptySet())
     val connectedBottles: StateFlow<Set<String>> = _connectedBottles.asStateFlow()
+
+    private val _capSettings = MutableStateFlow<Map<String, CapSettingsSnapshot>>(emptyMap())
+    val capSettings: StateFlow<Map<String, CapSettingsSnapshot>> = _capSettings.asStateFlow()
+
+    private val _capSensors = MutableStateFlow<Map<String, CapSensorSnapshot>>(emptyMap())
+    val capSensors: StateFlow<Map<String, CapSensorSnapshot>> = _capSensors.asStateFlow()
+
+    private val _controlActionStatus = MutableStateFlow<Map<String, String>>(emptyMap())
+    val controlActionStatus: StateFlow<Map<String, String>> = _controlActionStatus.asStateFlow()
 
     private class WarmSession(
         val client: BottleGattClient,
@@ -146,6 +164,7 @@ class BottleSyncCoordinator(
         if (companionAssociationId != null) {
             startCompanionPresenceObservation(companionAssociationId)
         }
+        backgroundBleScanManager.syncRegistration()
         return entity
     }
 
@@ -174,6 +193,10 @@ class BottleSyncCoordinator(
         tofLogDao.deleteForBottle(bleName)
         debugLogDao.deleteForBottle(bleName)
         _syncStages.update { it - bleName }
+        _capSettings.update { it - bleName }
+        _capSensors.update { it - bleName }
+        _controlActionStatus.update { it - bleName }
+        backgroundBleScanManager.syncRegistration()
     }
 
     suspend fun syncBottle(
@@ -241,6 +264,185 @@ class BottleSyncCoordinator(
                 ),
             )
             result
+        }
+
+    /**
+     * Runs an interactive BLE command against [bleName], reusing a parked warm GATT session
+     * if available (or connecting on demand), and keeping it warm afterwards.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun <T> withInteractiveClient(
+        bleName: String,
+        actionLabel: String,
+        block: suspend (BottleGattClient) -> T,
+    ): Result<T> = withContext(Dispatchers.IO) {
+        if (!hasBlePermissions()) {
+            return@withContext Result.failure(BleException.MissingPermission(Manifest.permission.BLUETOOTH_CONNECT))
+        }
+        if (!bleScanner.isBluetoothEnabled()) {
+            return@withContext Result.failure(BleException.BluetoothDisabled())
+        }
+
+        // Wait for any active sync on this bottle to finish first so GATT ops never collide.
+        inFlightMutex.withLock { inFlightSyncs[bleName] }?.let { runCatching { it.await() } }
+
+        _controlActionStatus.update { it + (bleName to actionLabel) }
+        try {
+            var client = takeWarmClient(bleName)
+            var result: Result<T>? = null
+            if (client != null) {
+                try {
+                    val value = block(client)
+                    parkWarmClient(bleName, client)
+                    result = Result.success(value)
+                } catch (_: BleException.Disconnected) {
+                    client.close()
+                    client = null
+                }
+            }
+
+            if (result == null) {
+                val scanned = bleScanner.findBottle(
+                    targetBleName = bleName,
+                    timeout = 15.seconds,
+                    profile = ScanProfile.LOW_LATENCY,
+                ) ?: return@withContext Result.failure(BleException.Timeout("findBottle($bleName)"))
+                delay(150)
+                val fresh = BottleGattClient.connect(appContext, scanned.device)
+                _connectedBottles.update { it + bleName }
+                var parked = false
+                try {
+                    val value = block(fresh)
+                    if (fresh.isConnected) {
+                        parked = true
+                        parkWarmClient(bleName, fresh)
+                    }
+                    result = Result.success(value)
+                } finally {
+                    if (!parked) {
+                        fresh.close()
+                        sessionMutex.withLock { _connectedBottles.value = warmSessions.keys.toSet() }
+                    }
+                }
+            }
+
+            result
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Interactive action '$actionLabel' failed for $bleName: ${t.message}")
+            Result.failure(t)
+        } finally {
+            _controlActionStatus.update { it - bleName }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun triggerUv(bleName: String, mode: CapEnumUvActivationMode): Result<Unit> {
+        val label = when (mode) {
+            CapEnumUvActivationMode.UV_ACTIVATION_STANDARD -> "Starting UV Standard…"
+            CapEnumUvActivationMode.UV_ACTIVATION_ADVENTURE -> "Starting UV Adventure…"
+            CapEnumUvActivationMode.UV_ACTIVATION_STOP -> "Stopping UV…"
+            CapEnumUvActivationMode.UV_ACTIVATION_MAINTENANCE -> "Starting UV Maintenance…"
+        }
+        return withInteractiveClient(bleName, label) { client ->
+            client.setUvActivation(mode)
+            delay(250)
+            val ui = client.getUiState()
+            if (ui != null) {
+                _capSettings.update { map ->
+                    val prev = map[bleName] ?: CapSettingsSnapshot()
+                    map + (bleName to prev.copy(uiState = ui))
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun setPowerSavingMode(bleName: String, enabled: Boolean): Result<Unit> {
+        val mode = if (enabled) CapPowerSavingMode.POWER_SAVING_MODE_ON else CapPowerSavingMode.POWER_SAVING_MODE_OFF
+        return withInteractiveClient(bleName, "Updating Power Saving…") { client ->
+            client.setPowerSavingMode(mode)
+            val ui = client.getUiState()
+            if (ui != null) {
+                _capSettings.update { map ->
+                    val prev = map[bleName] ?: CapSettingsSnapshot()
+                    map + (bleName to prev.copy(uiState = ui))
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun syncCapClock(bleName: String): Result<Long> =
+        withInteractiveClient(bleName, "Syncing cap clock…") { client ->
+            val nowMs = System.currentTimeMillis()
+            client.setCapTimeMs(nowMs)
+            val readBack = client.getCapTimeMs() ?: nowMs
+            _capSettings.update { map ->
+                val prev = map[bleName] ?: CapSettingsSnapshot()
+                map + (bleName to prev.copy(capTimeMs = readBack, phoneTimeMsAtRead = System.currentTimeMillis()))
+            }
+            readBack
+        }
+
+    @SuppressLint("MissingPermission")
+    suspend fun updateHydroReminder(bleName: String, settings: CapHydroReminderSettings): Result<Unit> =
+        withInteractiveClient(bleName, "Saving reminder…") { client ->
+            client.setHydroReminderSettings(settings)
+            val confirmed = client.getHydroReminderSettings() ?: settings
+            _capSettings.update { map ->
+                val prev = map[bleName] ?: CapSettingsSnapshot()
+                map + (bleName to prev.copy(hydroReminder = confirmed))
+            }
+        }
+
+    @SuppressLint("MissingPermission")
+    suspend fun updateDoNotDisturb(bleName: String, settings: CapDoNotDisturbSettings): Result<Unit> =
+        withInteractiveClient(bleName, "Saving Do Not Disturb…") { client ->
+            client.setDoNotDisturbSettings(settings)
+            val confirmed = client.getDoNotDisturbSettings() ?: settings
+            _capSettings.update { map ->
+                val prev = map[bleName] ?: CapSettingsSnapshot()
+                map + (bleName to prev.copy(doNotDisturb = confirmed))
+            }
+        }
+
+    @SuppressLint("MissingPermission")
+    suspend fun measureWaterLevelNow(bleName: String): Result<CapTofState?> =
+        withInteractiveClient(bleName, "Measuring water level…") { client ->
+            val tof = client.getTofState()
+            if (tof != null) {
+                bottleDao.getByName(bleName)?.let { bottle ->
+                    bottleDao.upsert(
+                        bottle.copy(
+                            lastDistanceMm = tof.distanceInMillimeter,
+                            lastSeenEpochSec = Instant.now().epochSecond,
+                        )
+                    )
+                }
+                _capSensors.update { map ->
+                    val prev = map[bleName] ?: CapSensorSnapshot()
+                    map + (bleName to prev.copy(tofState = tof, capturedAtEpochMs = System.currentTimeMillis()))
+                }
+            }
+            tof
+        }
+
+    @SuppressLint("MissingPermission")
+    suspend fun readLiveSensors(bleName: String): Result<CapSensorSnapshot> =
+        withInteractiveClient(bleName, "Reading sensors…") { client ->
+            val snapshot = client.readSensorSnapshot(includeTofMeasurement = false)
+            _capSensors.update { it + (bleName to snapshot) }
+            snapshot
+        }
+
+    @SuppressLint("MissingPermission")
+    suspend fun refreshCapSettings(bleName: String): Result<CapSettingsSnapshot> =
+        withInteractiveClient(bleName, "Reading cap settings…") { client ->
+            val snapshot = client.readSettingsSnapshot()
+            _capSettings.update { it + (bleName to snapshot) }
+            snapshot
         }
 
     @SuppressLint("MissingPermission")
@@ -520,9 +722,22 @@ class BottleSyncCoordinator(
                 lastDistanceMm = allLogs.lastOrNull()?.distanceInMillimeter ?: updatedBottle.lastDistanceMm,
             )
 
-            // 3) Incremental cap debug logs (foreground only so background worker exits fast)
+            // 3) Incremental cap debug logs & settings snapshot (foreground only so background exits fast)
             val fetchedDebug = if (!isBackground) {
-                syncDebugLogs(bleName, client)
+                val dbg = syncDebugLogs(bleName, client)
+                if (!isWarmReuse || _capSettings.value[bleName] == null) {
+                    runCatching { client.readSettingsSnapshot() }.getOrNull()?.let { snap ->
+                        _capSettings.update { it + (bleName to snap) }
+                    }
+                } else {
+                    client.getUiState()?.let { ui ->
+                        _capSettings.update { map ->
+                            val prev = map[bleName] ?: CapSettingsSnapshot()
+                            map + (bleName to prev.copy(uiState = ui))
+                        }
+                    }
+                }
+                dbg
             } else {
                 0
             }

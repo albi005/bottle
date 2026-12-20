@@ -1,21 +1,27 @@
 package hu.alb1.bottle
 
 import hu.alb1.bottle.ble.LarqDeviceIdentity
+import hu.alb1.bottle.data.BottleEntity
 import hu.alb1.bottle.data.DebugLogCategory
+import hu.alb1.bottle.data.TofLogEntry
 import hu.alb1.bottle.health.HealthConnectSyncer
 import hu.alb1.bottle.proto.CapActivationLog
 import hu.alb1.bottle.proto.CapAdcLog
 import hu.alb1.bottle.proto.CapEnumFaultType
+import hu.alb1.bottle.proto.CapEnumTofTriggerType
 import hu.alb1.bottle.proto.CapEnumUvActivationMode
 import hu.alb1.bottle.proto.CapFaultLog
 import hu.alb1.bottle.proto.CapStateLog
 import hu.alb1.bottle.sync.BottleSyncCoordinator
+import hu.alb1.bottle.ui.MainViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
 
 class LarqDeviceIdentityAndHealthTest {
 
@@ -114,5 +120,30 @@ class LarqDeviceIdentityAndHealthTest {
         assertEquals(DebugLogCategory.ADC_CHARGING, adcEntry.category)
         assertTrue(adcEntry.summary.contains("bat=4.12V"))
         assertTrue(adcEntry.details.contains("pcbT=9800Ω"))
+    }
+
+    @Test
+    fun `computeStats aggregates 7-day hydration bars accurately`() {
+        val zone = ZoneOffset.UTC
+        val today = LocalDate.of(2026, 12, 20)
+        val yesterdayNoon = today.minusDays(1).atTime(12, 0).toEpochSecond(zone)
+        val todayNoon = today.atTime(12, 0).toEpochSecond(zone)
+
+        val bottle = BottleEntity(bleName = "LARQ_0jMdSZS8blV", bottleSizeMl = 1000)
+        val logs = listOf(
+            TofLogEntry(1, bottle.bleName, yesterdayNoon, CapEnumTofTriggerType.TYPE_INTERVAL, 0, 100, 0f),
+            TofLogEntry(2, bottle.bleName, yesterdayNoon + 60, CapEnumTofTriggerType.TYPE_INTERVAL, 80, 100, 0f),
+            TofLogEntry(3, bottle.bleName, todayNoon, CapEnumTofTriggerType.TYPE_INTERVAL, 0, 100, 0f),
+            TofLogEntry(4, bottle.bleName, todayNoon + 60, CapEnumTofTriggerType.TYPE_INTERVAL, 55, 100, 0f),
+        )
+
+        val stats = MainViewModel.computeStats(bottle, logs, debugCount = 42, zone = zone, today = today)
+        assertEquals(7, stats.last7Days.size)
+        assertTrue(stats.last7Days.last().isToday)
+        assertEquals(1, stats.todaySipCount)
+        assertTrue(stats.todayTotalMl in 150..250)
+        assertEquals(1, stats.last7Days[5].sipCount) // yesterday
+        assertTrue(stats.last7Days[5].totalMl > 250)
+        assertEquals(42, stats.totalDebugLogCount)
     }
 }

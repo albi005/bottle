@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState,
                     pagedLogs = pagedLogs,
                     pagedDebugLogs = pagedDebugLogs,
+                    onClearBanner = viewModel::clearBanner,
                     onRequestBlePermissions = ::requestBlePermissions,
                     onRequestHealthPermissions = ::requestHealthPermissions,
                     onLaunchCompanionPicker = ::launchCompanionAssociation,
@@ -89,6 +90,16 @@ class MainActivity : ComponentActivity() {
                     onDisconnectBottle = viewModel::disconnectBottle,
                     onSyncHealthConnectOnly = viewModel::syncHealthConnectOnly,
                     onUnpairBottle = viewModel::unpairBottle,
+                    onMeasureWaterLevel = viewModel::measureWaterLevelNow,
+                    onTriggerUv = viewModel::triggerUv,
+                    onSetPowerSaving = viewModel::setPowerSavingMode,
+                    onSyncClock = viewModel::syncCapClock,
+                    onSaveHydroReminder = viewModel::updateHydroReminder,
+                    onSaveDoNotDisturb = viewModel::updateDoNotDisturb,
+                    onReadLiveSensors = viewModel::readLiveSensors,
+                    onRefreshCapSettings = viewModel::refreshCapSettings,
+                    onSetDailyGoalMl = viewModel::setDailyGoalMl,
+                    onSetInstantBgScan = viewModel::setInstantBackgroundScanEnabled,
                 )
             }
         }

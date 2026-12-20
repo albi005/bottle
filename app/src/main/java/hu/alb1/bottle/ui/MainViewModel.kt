@@ -12,6 +12,8 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import hu.alb1.bottle.AppContainer
 import hu.alb1.bottle.ble.BleException
+import hu.alb1.bottle.ble.CapSensorSnapshot
+import hu.alb1.bottle.ble.CapSettingsSnapshot
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.ble.ScanProfile
 import hu.alb1.bottle.ble.ScannedBottle
@@ -19,10 +21,14 @@ import hu.alb1.bottle.data.BottleEntity
 import hu.alb1.bottle.data.DebugLogCategory
 import hu.alb1.bottle.data.DebugLogEntry
 import hu.alb1.bottle.data.TofLogEntry
+import hu.alb1.bottle.data.UserPreferences
 import hu.alb1.bottle.domain.Sip
 import hu.alb1.bottle.domain.TofAlgorithm
 import hu.alb1.bottle.health.HealthConnectAvailability
 import hu.alb1.bottle.health.HealthPermissionState
+import hu.alb1.bottle.proto.CapDoNotDisturbSettings
+import hu.alb1.bottle.proto.CapEnumUvActivationMode
+import hu.alb1.bottle.proto.CapHydroReminderSettings
 import hu.alb1.bottle.sync.BottleSyncStage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -41,8 +47,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.TextStyle
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.seconds
 
@@ -52,10 +61,19 @@ data class DiscoveryUiState(
     val errorMessage: String? = null,
 )
 
+data class DailyHydrationBar(
+    val date: LocalDate,
+    val shortLabel: String,
+    val totalMl: Int,
+    val sipCount: Int,
+    val isToday: Boolean,
+)
+
 data class BottleDashboardStats(
     val todayTotalMl: Int = 0,
     val todaySipCount: Int = 0,
     val estimatedCurrentMl: Int? = null,
+    val last7Days: List<DailyHydrationBar> = emptyList(),
     val recentSips: List<Sip> = emptyList(),
     val totalLogCount: Int = 0,
     val totalDebugLogCount: Int = 0,
@@ -64,19 +82,25 @@ data class BottleDashboardStats(
 data class MainUiState(
     val hasBlePermissions: Boolean = false,
     val isBluetoothEnabled: Boolean = true,
+    val isBgScanRegistered: Boolean = false,
     val healthPermissions: HealthPermissionState = HealthPermissionState(
         availability = HealthConnectAvailability.AVAILABLE,
         hasCorePermissions = false,
         hasBackgroundPermission = false,
         hasHistoryPermission = false,
     ),
+    val preferences: UserPreferences = UserPreferences(),
     val pairedBottles: List<BottleEntity> = emptyList(),
     val selectedBottleName: String? = null,
     val connectedBottles: Set<String> = emptySet(),
     val syncStages: Map<String, BottleSyncStage> = emptyMap(),
+    val capSettings: Map<String, CapSettingsSnapshot> = emptyMap(),
+    val capSensors: Map<String, CapSensorSnapshot> = emptyMap(),
+    val controlStatus: Map<String, String> = emptyMap(),
     val stats: BottleDashboardStats = BottleDashboardStats(),
     val selectedDebugCategory: DebugLogCategory? = null,
     val discovery: DiscoveryUiState = DiscoveryUiState(),
+    val transientBanner: String? = null,
 ) {
     val selectedBottle: BottleEntity?
         get() = pairedBottles.firstOrNull { it.bleName == selectedBottleName }
@@ -101,6 +125,7 @@ class MainViewModel(
     private val selectedBottleName = MutableStateFlow<String?>(null)
     private val selectedDebugCategory = MutableStateFlow<DebugLogCategory?>(null)
     private val discoveryState = MutableStateFlow(DiscoveryUiState())
+    private val transientBanner = MutableStateFlow<String?>(null)
 
     private var discoveryJob: Job? = null
 
@@ -168,15 +193,17 @@ class MainViewModel(
             }
         }.cachedIn(viewModelScope)
 
-    private val permissionsSummaryFlow = combine(
+    private val systemSliceFlow = combine(
         blePermissionState,
         bluetoothEnabledState,
+        container.backgroundBleScanManager.isRegistered,
         healthPermissionState,
-    ) { blePerms, btEnabled, healthPerms ->
-        Triple(blePerms, btEnabled, healthPerms)
+        container.appPreferences.state,
+    ) { blePerms, btEnabled, bgRegistered, healthPerms, prefs ->
+        SystemSlice(blePerms, btEnabled, bgRegistered, healthPerms, prefs)
     }
 
-    private val bottleStateFlow = combine(
+    private val bottleSliceFlow = combine(
         pairedBottlesFlow,
         selectedBottleName,
         container.syncCoordinator.connectedBottles,
@@ -192,23 +219,39 @@ class MainViewModel(
         )
     }
 
-    val uiState: StateFlow<MainUiState> = combine(
-        permissionsSummaryFlow,
-        bottleStateFlow,
+    private val controlSliceFlow = combine(
+        container.syncCoordinator.capSettings,
+        container.syncCoordinator.capSensors,
+        container.syncCoordinator.controlActionStatus,
         selectedDebugCategory,
+        transientBanner,
+    ) { settings, sensors, status, debugCat, banner ->
+        ControlSlice(settings, sensors, status, debugCat, banner)
+    }
+
+    val uiState: StateFlow<MainUiState> = combine(
+        systemSliceFlow,
+        bottleSliceFlow,
+        controlSliceFlow,
         discoveryState,
-    ) { (blePerms, btEnabled, healthPerms), bottleSlice, debugCategory, discovery ->
+    ) { sys, bottle, ctrl, discovery ->
         MainUiState(
-            hasBlePermissions = blePerms,
-            isBluetoothEnabled = btEnabled,
-            healthPermissions = healthPerms,
-            pairedBottles = bottleSlice.pairedBottles,
-            selectedBottleName = bottleSlice.selectedBottleName,
-            connectedBottles = bottleSlice.connectedBottles,
-            syncStages = bottleSlice.syncStages,
-            stats = bottleSlice.stats,
-            selectedDebugCategory = debugCategory,
+            hasBlePermissions = sys.blePerms,
+            isBluetoothEnabled = sys.btEnabled,
+            isBgScanRegistered = sys.bgRegistered,
+            healthPermissions = sys.healthPerms,
+            preferences = sys.prefs,
+            pairedBottles = bottle.pairedBottles,
+            selectedBottleName = bottle.selectedBottleName,
+            connectedBottles = bottle.connectedBottles,
+            syncStages = bottle.syncStages,
+            capSettings = ctrl.capSettings,
+            capSensors = ctrl.capSensors,
+            controlStatus = ctrl.controlStatus,
+            stats = bottle.stats,
+            selectedDebugCategory = ctrl.debugCat,
             discovery = discovery,
+            transientBanner = ctrl.banner,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -216,7 +259,16 @@ class MainViewModel(
         initialValue = MainUiState(
             hasBlePermissions = container.syncCoordinator.hasBlePermissions(),
             isBluetoothEnabled = container.bleScanner.isBluetoothEnabled(),
+            preferences = container.appPreferences.state.value,
         ),
+    )
+
+    private data class SystemSlice(
+        val blePerms: Boolean,
+        val btEnabled: Boolean,
+        val bgRegistered: Boolean,
+        val healthPerms: HealthPermissionState,
+        val prefs: UserPreferences,
     )
 
     private data class BottleSlice(
@@ -227,11 +279,24 @@ class MainViewModel(
         val stats: BottleDashboardStats,
     )
 
+    private data class ControlSlice(
+        val capSettings: Map<String, CapSettingsSnapshot>,
+        val capSensors: Map<String, CapSensorSnapshot>,
+        val controlStatus: Map<String, String>,
+        val debugCat: DebugLogCategory?,
+        val banner: String?,
+    )
+
+    fun clearBanner() {
+        transientBanner.value = null
+    }
+
     fun refreshSystemState() {
         blePermissionState.value = container.syncCoordinator.hasBlePermissions()
         bluetoothEnabledState.value = container.bleScanner.isBluetoothEnabled()
         viewModelScope.launch {
             healthPermissionState.value = container.healthConnectSyncer.getPermissionState()
+            container.backgroundBleScanManager.syncRegistration()
         }
     }
 
@@ -266,6 +331,17 @@ class MainViewModel(
 
     fun selectDebugCategory(category: DebugLogCategory?) {
         selectedDebugCategory.value = category
+    }
+
+    fun setDailyGoalMl(goalMl: Int) {
+        container.appPreferences.setDailyGoalMl(goalMl)
+    }
+
+    fun setInstantBackgroundScanEnabled(enabled: Boolean) {
+        container.appPreferences.setInstantBackgroundScanEnabled(enabled)
+        viewModelScope.launch {
+            container.backgroundBleScanManager.syncRegistration()
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -382,37 +458,129 @@ class MainViewModel(
         }
     }
 
-    private fun computeStats(
-        bottle: BottleEntity,
-        logs: List<TofLogEntry>,
-        debugCount: Int,
-    ): BottleDashboardStats {
-        val algo = TofAlgorithm.forBottleSize(bottle.bottleSizeMl)
-        val sips = algo.processLogs(logs)
-
-        val zone = ZoneId.systemDefault()
-        val startOfTodaySec = LocalDate.now(zone).atStartOfDay(zone).toEpochSecond()
-
-        val todaySips = sips.filter { it.timestamp >= startOfTodaySec }
-        val todayTotalMl = todaySips.sumOf { it.volumeMl }.roundToInt()
-
-        val latestDist = bottle.lastDistanceMm ?: logs.lastOrNull()?.distanceInMillimeter
-        val estimatedCurrentMl = latestDist?.let { dist ->
-            algo.distanceToVolume(dist).roundToInt()
+    fun triggerUv(bleName: String, mode: CapEnumUvActivationMode) {
+        viewModelScope.launch {
+            container.syncCoordinator.triggerUv(bleName, mode)
+                .onSuccess {
+                    val label = when (mode) {
+                        CapEnumUvActivationMode.UV_ACTIVATION_STANDARD -> "UV Standard started"
+                        CapEnumUvActivationMode.UV_ACTIVATION_ADVENTURE -> "UV Adventure started"
+                        CapEnumUvActivationMode.UV_ACTIVATION_STOP -> "UV stopped"
+                        CapEnumUvActivationMode.UV_ACTIVATION_MAINTENANCE -> "UV Maintenance started"
+                    }
+                    transientBanner.value = label
+                }
+                .onFailure { transientBanner.value = "UV command failed: ${it.message}" }
         }
+    }
 
-        return BottleDashboardStats(
-            todayTotalMl = todayTotalMl,
-            todaySipCount = todaySips.size,
-            estimatedCurrentMl = estimatedCurrentMl,
-            recentSips = sips.asReversed().take(50),
-            totalLogCount = logs.size,
-            totalDebugLogCount = debugCount,
-        )
+    fun setPowerSavingMode(bleName: String, enabled: Boolean) {
+        viewModelScope.launch {
+            container.syncCoordinator.setPowerSavingMode(bleName, enabled)
+                .onSuccess {
+                    transientBanner.value = if (enabled) "Power saving enabled" else "Power saving disabled"
+                }
+                .onFailure { transientBanner.value = "Failed: ${it.message}" }
+        }
+    }
+
+    fun syncCapClock(bleName: String) {
+        viewModelScope.launch {
+            container.syncCoordinator.syncCapClock(bleName)
+                .onSuccess { transientBanner.value = "Cap clock synced to phone" }
+                .onFailure { transientBanner.value = "Clock sync failed: ${it.message}" }
+        }
+    }
+
+    fun updateHydroReminder(bleName: String, settings: CapHydroReminderSettings) {
+        viewModelScope.launch {
+            container.syncCoordinator.updateHydroReminder(bleName, settings)
+                .onSuccess { transientBanner.value = "Hydration reminder saved" }
+                .onFailure { transientBanner.value = "Reminder save failed: ${it.message}" }
+        }
+    }
+
+    fun updateDoNotDisturb(bleName: String, settings: CapDoNotDisturbSettings) {
+        viewModelScope.launch {
+            container.syncCoordinator.updateDoNotDisturb(bleName, settings)
+                .onSuccess { transientBanner.value = "Do Not Disturb saved" }
+                .onFailure { transientBanner.value = "DND save failed: ${it.message}" }
+        }
+    }
+
+    fun measureWaterLevelNow(bleName: String) {
+        viewModelScope.launch {
+            container.syncCoordinator.measureWaterLevelNow(bleName)
+                .onSuccess { tof ->
+                    transientBanner.value = if (tof != null) {
+                        "Measured ${tof.distanceInMillimeter} mm (${tof.kcps} kcps)"
+                    } else {
+                        "No ToF reading returned"
+                    }
+                }
+                .onFailure { transientBanner.value = "Measurement failed: ${it.message}" }
+        }
+    }
+
+    fun readLiveSensors(bleName: String) {
+        viewModelScope.launch {
+            container.syncCoordinator.readLiveSensors(bleName)
+                .onFailure { transientBanner.value = "Sensor read failed: ${it.message}" }
+        }
+    }
+
+    fun refreshCapSettings(bleName: String) {
+        viewModelScope.launch {
+            container.syncCoordinator.refreshCapSettings(bleName)
+                .onFailure { transientBanner.value = "Settings read failed: ${it.message}" }
+        }
     }
 
     companion object {
         private const val TAG = "MainViewModel"
+
+        internal fun computeStats(
+            bottle: BottleEntity,
+            logs: List<TofLogEntry>,
+            debugCount: Int,
+            zone: ZoneId = ZoneId.systemDefault(),
+            today: LocalDate = LocalDate.now(zone),
+        ): BottleDashboardStats {
+            val algo = TofAlgorithm.forBottleSize(bottle.bottleSizeMl)
+            val sips = algo.processLogs(logs)
+
+            val sipsByDate = sips.groupBy { sip ->
+                Instant.ofEpochSecond(sip.timestamp).atZone(zone).toLocalDate()
+            }
+
+            val last7Days = (6 downTo 0).map { offset ->
+                val day = today.minusDays(offset.toLong())
+                val daySips = sipsByDate[day].orEmpty()
+                DailyHydrationBar(
+                    date = day,
+                    shortLabel = day.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()),
+                    totalMl = daySips.sumOf { it.volumeMl }.roundToInt(),
+                    sipCount = daySips.size,
+                    isToday = offset == 0,
+                )
+            }
+
+            val todayBar = last7Days.last()
+            val latestDist = bottle.lastDistanceMm ?: logs.lastOrNull()?.distanceInMillimeter
+            val estimatedCurrentMl = latestDist?.let { dist ->
+                algo.distanceToVolume(dist).roundToInt()
+            }
+
+            return BottleDashboardStats(
+                todayTotalMl = todayBar.totalMl,
+                todaySipCount = todayBar.sipCount,
+                estimatedCurrentMl = estimatedCurrentMl,
+                last7Days = last7Days,
+                recentSips = sips.asReversed().take(100),
+                totalLogCount = logs.size,
+                totalDebugLogCount = debugCount,
+            )
+        }
 
         fun factory(container: AppContainer): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {

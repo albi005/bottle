@@ -13,6 +13,7 @@
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-permission android:name="android.permission.health.READ_HYDRATION" />
     <uses-permission android:name="android.permission.health.WRITE_HYDRATION" />
@@ -52,7 +53,23 @@
             </intent-filter>
         </activity-alias>
 
-        <!-- Optional Companion Device presence service (wakes sync if MAC is stable/bonded) -->
+        <!-- Hardware-offloaded background BLE scan receiver (survives RPA rotations) -->
+        <receiver
+            android:name=".sync.BlePresenceReceiver"
+            android:exported="false" />
+
+        <!-- Re-registers background BLE scan after reboot / app upgrade / Bluetooth toggle -->
+        <receiver
+            android:name=".sync.BootAndBluetoothReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.bluetooth.adapter.action.STATE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Optional Companion Device presence service -->
         <service
             android:name=".sync.BottleCompanionService"
             android:exported="true"

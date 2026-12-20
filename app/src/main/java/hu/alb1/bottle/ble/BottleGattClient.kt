@@ -16,33 +16,66 @@ import androidx.annotation.RequiresPermission
 import com.squareup.wire.AnyMessage
 import com.squareup.wire.Message
 import com.squareup.wire.ProtoAdapter
+import hu.alb1.bottle.proto.CapAccelerometerState
 import hu.alb1.bottle.proto.CapActivationLog
 import hu.alb1.bottle.proto.CapAdcLog
+import hu.alb1.bottle.proto.CapAmbientLightSensorState
 import hu.alb1.bottle.proto.CapBleRequest
 import hu.alb1.bottle.proto.CapBleResponse
+import hu.alb1.bottle.proto.CapBottleSensorState
+import hu.alb1.bottle.proto.CapDoNotDisturbSettings
 import hu.alb1.bottle.proto.CapEnumLogQuerySearchAlgo
 import hu.alb1.bottle.proto.CapEnumResponseCode
+import hu.alb1.bottle.proto.CapEnumUvActivationMode
 import hu.alb1.bottle.proto.CapFaultLog
+import hu.alb1.bottle.proto.CapHallEffectSensorState
+import hu.alb1.bottle.proto.CapHydroReminderSettings
 import hu.alb1.bottle.proto.CapLogQuery
+import hu.alb1.bottle.proto.CapPowerSavingMode
+import hu.alb1.bottle.proto.CapSipSensorState
 import hu.alb1.bottle.proto.CapStateLog
+import hu.alb1.bottle.proto.CapTimeSettings
 import hu.alb1.bottle.proto.CapTofLog
 import hu.alb1.bottle.proto.CapTofSettings
 import hu.alb1.bottle.proto.CapTofState
 import hu.alb1.bottle.proto.RequestGetActivationCapAdcLog
+import hu.alb1.bottle.proto.RequestGetCapAccelerometerState
 import hu.alb1.bottle.proto.RequestGetCapActivationLog
+import hu.alb1.bottle.proto.RequestGetCapAmbientLightSensorState
+import hu.alb1.bottle.proto.RequestGetCapBottleSensorState
+import hu.alb1.bottle.proto.RequestGetCapDoNotDisturbSettings
 import hu.alb1.bottle.proto.RequestGetCapFaultLog
+import hu.alb1.bottle.proto.RequestGetCapHallEffectSensorState
+import hu.alb1.bottle.proto.RequestGetCapHydroReminderSettings
+import hu.alb1.bottle.proto.RequestGetCapSipSensorState
 import hu.alb1.bottle.proto.RequestGetCapStateLog
+import hu.alb1.bottle.proto.RequestGetCapTimeSettings
 import hu.alb1.bottle.proto.RequestGetCapTofLog
 import hu.alb1.bottle.proto.RequestGetCapTofSettings
 import hu.alb1.bottle.proto.RequestGetCapTofState
+import hu.alb1.bottle.proto.RequestGetCapUiState
 import hu.alb1.bottle.proto.RequestGetChargingCapAdcLog
+import hu.alb1.bottle.proto.RequestSetCapDoNotDisturbSettings
+import hu.alb1.bottle.proto.RequestSetCapHydroReminderSettings
+import hu.alb1.bottle.proto.RequestSetCapPowerSavingMode
+import hu.alb1.bottle.proto.RequestSetCapTimeSettings
+import hu.alb1.bottle.proto.RequestSetCapUvActivate
 import hu.alb1.bottle.proto.ResponseGetActivationCapAdcLog
+import hu.alb1.bottle.proto.ResponseGetCapAccelerometerState
 import hu.alb1.bottle.proto.ResponseGetCapActivationLog
+import hu.alb1.bottle.proto.ResponseGetCapAmbientLightSensorState
+import hu.alb1.bottle.proto.ResponseGetCapBottleSensorState
+import hu.alb1.bottle.proto.ResponseGetCapDoNotDisturbSettings
 import hu.alb1.bottle.proto.ResponseGetCapFaultLog
+import hu.alb1.bottle.proto.ResponseGetCapHallEffectSensorState
+import hu.alb1.bottle.proto.ResponseGetCapHydroReminderSettings
+import hu.alb1.bottle.proto.ResponseGetCapSipSensorState
 import hu.alb1.bottle.proto.ResponseGetCapStateLog
+import hu.alb1.bottle.proto.ResponseGetCapTimeSettings
 import hu.alb1.bottle.proto.ResponseGetCapTofLog
 import hu.alb1.bottle.proto.ResponseGetCapTofSettings
 import hu.alb1.bottle.proto.ResponseGetCapTofState
+import hu.alb1.bottle.proto.ResponseGetCapUiState
 import hu.alb1.bottle.proto.ResponseGetChargingCapAdcLog
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -73,6 +106,25 @@ enum class GattConnectionState {
     CONNECTED,
     DISCONNECTED,
 }
+
+data class CapSettingsSnapshot(
+    val uiState: ResponseGetCapUiState? = null,
+    val tofSettings: CapTofSettings? = null,
+    val hydroReminder: CapHydroReminderSettings? = null,
+    val doNotDisturb: CapDoNotDisturbSettings? = null,
+    val capTimeMs: Long? = null,
+    val phoneTimeMsAtRead: Long = System.currentTimeMillis(),
+)
+
+data class CapSensorSnapshot(
+    val tofState: CapTofState? = null,
+    val hall: CapHallEffectSensorState? = null,
+    val bottleSensor: CapBottleSensorState? = null,
+    val sipSensor: CapSipSensorState? = null,
+    val ambientLight: CapAmbientLightSensorState? = null,
+    val accelerometer: CapAccelerometerState? = null,
+    val capturedAtEpochMs: Long = System.currentTimeMillis(),
+)
 
 /**
  * Fully async, leak-proof BLE GATT client for LARQ caps.
@@ -243,6 +295,20 @@ class BottleGattClient private constructor(
         ?: throw BleException.ProtocolError("Cap returned empty body for ${responseAdapter.typeUrl}")
 
     /**
+     * Executes a SET/action command over NUS that returns `RESPONSE_CODE_SUCCESS` with no body.
+     */
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun <Req : Message<Req, *>> rpcCommand(
+        request: Req,
+        timeout: Duration = RPC_TIMEOUT,
+    ) = rpcMutex.withLock {
+        val response = sendRawRpcLocked(request, timeout)
+        if (response.code != CapEnumResponseCode.RESPONSE_CODE_SUCCESS) {
+            throw BleException.ProtocolError("Cap returned ${response.code} for ${request.javaClass.simpleName}")
+        }
+    }
+
+    /**
      * Executes a protobuf RPC over NUS. Returns `null` if the cap replies with
      * `RESPONSE_CODE_SUCCESS` and an omitted/empty `body` (e.g., log query with 0 new items).
      */
@@ -252,6 +318,25 @@ class BottleGattClient private constructor(
         responseAdapter: ProtoAdapter<Resp>,
         timeout: Duration = RPC_TIMEOUT,
     ): Resp? = rpcMutex.withLock {
+        val response = sendRawRpcLocked(request, timeout)
+        if (response.code != CapEnumResponseCode.RESPONSE_CODE_SUCCESS) {
+            throw BleException.ProtocolError(
+                "Cap returned ${response.code} for requestId=${response.requestId}"
+            )
+        }
+        val body = response.body ?: return@withLock null
+        try {
+            body.unpack(responseAdapter)
+        } catch (t: Throwable) {
+            throw BleException.ProtocolError("Failed to unpack ${responseAdapter.typeUrl}", t)
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun <Req : Message<Req, *>> sendRawRpcLocked(
+        request: Req,
+        timeout: Duration,
+    ): CapBleResponse {
         ensureConnected()
         val requestId = requestIdCounter.getAndIncrement()
         val payload = CapBleRequest(
@@ -260,7 +345,7 @@ class BottleGattClient private constructor(
         ).encode()
 
         val responseDeferred = CompletableDeferred<CapBleResponse>()
-        supervisorScope {
+        return supervisorScope {
             // UNDISPATCHED guarantees txNotifications is subscribed before writeRx() transmits.
             val collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
@@ -289,19 +374,8 @@ class BottleGattClient private constructor(
 
             try {
                 writeRx(payload)
-                val response = awaitWithTimeout("RPC(id=$requestId)", timeout) {
+                awaitWithTimeout("RPC(id=$requestId)", timeout) {
                     responseDeferred.await()
-                }
-                if (response.code != CapEnumResponseCode.RESPONSE_CODE_SUCCESS) {
-                    throw BleException.ProtocolError(
-                        "Cap returned ${response.code} for requestId=$requestId"
-                    )
-                }
-                val body = response.body ?: return@supervisorScope null
-                try {
-                    body.unpack(responseAdapter)
-                } catch (t: Throwable) {
-                    throw BleException.ProtocolError("Failed to unpack ${responseAdapter.typeUrl}", t)
                 }
             } finally {
                 collectorJob.cancel()
@@ -355,6 +429,104 @@ class BottleGattClient private constructor(
     }.onFailure {
         Log.w(TAG, "getTofState failed: ${it.message}")
     }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun getUiState(): ResponseGetCapUiState? = runCatching {
+        rpc(RequestGetCapUiState(), ResponseGetCapUiState.ADAPTER)
+    }.onFailure {
+        Log.w(TAG, "getUiState failed: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun setUvActivation(mode: CapEnumUvActivationMode) {
+        rpcCommand(RequestSetCapUvActivate(mode = mode))
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun setPowerSavingMode(mode: CapPowerSavingMode) {
+        rpcCommand(RequestSetCapPowerSavingMode(mode = mode))
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun getCapTimeMs(): Long? = runCatching {
+        rpc(RequestGetCapTimeSettings(), ResponseGetCapTimeSettings.ADAPTER).settings?.timeInMillisec
+    }.onFailure {
+        Log.w(TAG, "getCapTimeMs failed: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun setCapTimeMs(epochMs: Long) {
+        rpcCommand(RequestSetCapTimeSettings(settings = CapTimeSettings(timeInMillisec = epochMs)))
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun getHydroReminderSettings(): CapHydroReminderSettings? = runCatching {
+        rpc(RequestGetCapHydroReminderSettings(), ResponseGetCapHydroReminderSettings.ADAPTER).settings
+    }.onFailure {
+        Log.w(TAG, "getHydroReminderSettings failed: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun setHydroReminderSettings(settings: CapHydroReminderSettings) {
+        rpcCommand(RequestSetCapHydroReminderSettings(settings = settings))
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun getDoNotDisturbSettings(): CapDoNotDisturbSettings? = runCatching {
+        rpc(RequestGetCapDoNotDisturbSettings(), ResponseGetCapDoNotDisturbSettings.ADAPTER).settings
+    }.onFailure {
+        Log.w(TAG, "getDoNotDisturbSettings failed: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun setDoNotDisturbSettings(settings: CapDoNotDisturbSettings) {
+        rpcCommand(RequestSetCapDoNotDisturbSettings(settings = settings))
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun readSettingsSnapshot(): CapSettingsSnapshot {
+        val ui = getUiState()
+        val tof = getTofSettings()
+        val hydro = getHydroReminderSettings()
+        val dnd = getDoNotDisturbSettings()
+        val capTime = getCapTimeMs()
+        return CapSettingsSnapshot(
+            uiState = ui,
+            tofSettings = tof,
+            hydroReminder = hydro,
+            doNotDisturb = dnd,
+            capTimeMs = capTime,
+            phoneTimeMsAtRead = System.currentTimeMillis(),
+        )
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun readSensorSnapshot(includeTofMeasurement: Boolean = false): CapSensorSnapshot {
+        val tof = if (includeTofMeasurement) getTofState() else null
+        val hall = runCatching {
+            rpc(RequestGetCapHallEffectSensorState(), ResponseGetCapHallEffectSensorState.ADAPTER).state
+        }.getOrNull()
+        val bottle = runCatching {
+            rpc(RequestGetCapBottleSensorState(), ResponseGetCapBottleSensorState.ADAPTER).state
+        }.getOrNull()
+        val sip = runCatching {
+            rpc(RequestGetCapSipSensorState(), ResponseGetCapSipSensorState.ADAPTER).state
+        }.getOrNull()
+        val als = runCatching {
+            rpc(RequestGetCapAmbientLightSensorState(), ResponseGetCapAmbientLightSensorState.ADAPTER).state
+        }.getOrNull()
+        val accel = runCatching {
+            rpc(RequestGetCapAccelerometerState(), ResponseGetCapAccelerometerState.ADAPTER).state
+        }.getOrNull()
+        return CapSensorSnapshot(
+            tofState = tof,
+            hall = hall,
+            bottleSensor = bottle,
+            sipSensor = sip,
+            ambientLight = als,
+            accelerometer = accel,
+        )
+    }
 
     /**
      * Generic cursor-based incremental log fetcher for all `CapLogQuery`-backed cap endpoints.
