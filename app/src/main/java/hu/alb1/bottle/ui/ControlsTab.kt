@@ -454,6 +454,9 @@ private fun BackgroundAndHealthCard(
                         append(if (isBgScanRegistered) "Hardware batch filter active" else "Inactive")
                         preferences.lastBackgroundWakeEpochSec?.let {
                             append(" • Last wake ${formatShortTime(it)}")
+                            preferences.lastBackgroundWakeStatus?.let { status ->
+                                append(" ($status)")
+                            }
                         }
                     }
                     Text(

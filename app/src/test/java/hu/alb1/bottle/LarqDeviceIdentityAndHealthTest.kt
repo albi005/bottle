@@ -151,13 +151,14 @@ class LarqDeviceIdentityAndHealthTest {
 
     @Test
     fun `background sync interval, batch delay, and quiet hours behave as expected`() {
-        assertEquals(15 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(15))
-        assertEquals(30 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(30))
-        assertEquals(30 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(60))
-        assertEquals(30 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(120))
+        assertEquals(7 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(15))
+        assertEquals(15 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(30))
+        assertEquals(15 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(60))
+        assertEquals(15 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(120))
 
         assertEquals(14 * 60L, BlePresenceReceiver.effectiveCooldownSeconds(15))
         assertEquals(59 * 60L, BlePresenceReceiver.effectiveCooldownSeconds(60))
+        assertEquals(5 * 60L, BlePresenceReceiver.FAILED_ATTEMPT_BACKOFF_SEC)
 
         assertTrue(BlePresenceReceiver.isQuietHour(23))
         assertTrue(BlePresenceReceiver.isQuietHour(0))

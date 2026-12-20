@@ -12,6 +12,7 @@ data class UserPreferences(
     val quietHoursEnabled: Boolean = true,
     val lastBackgroundWakeEpochSec: Long? = null,
     val lastBackgroundWakeBottle: String? = null,
+    val lastBackgroundWakeStatus: String? = null,
 ) {
     companion object {
         const val DEFAULT_DAILY_GOAL_ML = 2000
@@ -54,8 +55,14 @@ class AppPreferences(context: Context) {
     fun recordBgSyncAttempt(bleName: String, epochSec: Long) {
         prefs.edit()
             .putLong("$KEY_LAST_BG_ATTEMPT_PREFIX$bleName", epochSec)
+            .apply()
+    }
+
+    fun recordBgWakeTelemetry(bleName: String, epochSec: Long, status: String) {
+        prefs.edit()
             .putLong(KEY_LAST_BG_WAKE_EPOCH, epochSec)
             .putString(KEY_LAST_BG_WAKE_BOTTLE, bleName)
+            .putString(KEY_LAST_BG_WAKE_STATUS, status)
             .apply()
         _state.value = loadState()
     }
@@ -72,6 +79,7 @@ class AppPreferences(context: Context) {
             quietHoursEnabled = prefs.getBoolean(KEY_QUIET_HOURS_ENABLED, true),
             lastBackgroundWakeEpochSec = wakeSec,
             lastBackgroundWakeBottle = prefs.getString(KEY_LAST_BG_WAKE_BOTTLE, null),
+            lastBackgroundWakeStatus = prefs.getString(KEY_LAST_BG_WAKE_STATUS, null),
         )
     }
 
@@ -84,5 +92,6 @@ class AppPreferences(context: Context) {
         private const val KEY_LAST_BG_ATTEMPT_PREFIX = "last_bg_attempt_"
         private const val KEY_LAST_BG_WAKE_EPOCH = "last_bg_wake_epoch"
         private const val KEY_LAST_BG_WAKE_BOTTLE = "last_bg_wake_bottle"
+        private const val KEY_LAST_BG_WAKE_STATUS = "last_bg_wake_status"
     }
 }

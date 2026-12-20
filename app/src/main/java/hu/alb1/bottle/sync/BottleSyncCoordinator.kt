@@ -212,6 +212,9 @@ class BottleSyncCoordinator(
         knownDevice: BluetoothDevice? = null,
         isBackground: Boolean = false,
         scanTimeout: Duration = 20.seconds,
+        scanProfile: ScanProfile? = null,
+        connectTimeout: Duration = 15.seconds,
+        connectAttempts: Int = 3,
     ): SyncOutcome {
         val deferred = inFlightMutex.withLock {
             inFlightSyncs[bleName]?.takeIf { it.isActive } ?: appScope.async(Dispatchers.IO) {
@@ -221,6 +224,9 @@ class BottleSyncCoordinator(
                         knownDevice = knownDevice,
                         isBackground = isBackground,
                         scanTimeout = scanTimeout,
+                        scanProfile = scanProfile,
+                        connectTimeout = connectTimeout,
+                        connectAttempts = connectAttempts,
                     )
                 } finally {
                     inFlightMutex.withLock {
@@ -230,6 +236,11 @@ class BottleSyncCoordinator(
             }.also { inFlightSyncs[bleName] = it }
         }
         return deferred.await()
+    }
+
+    suspend fun cancelInFlightSync(bleName: String) {
+        val job = inFlightMutex.withLock { inFlightSyncs[bleName] }
+        job?.cancel()
     }
 
     suspend fun syncAllPairedBottles(isBackground: Boolean): Map<String, SyncOutcome> {
@@ -536,6 +547,9 @@ class BottleSyncCoordinator(
         knownDevice: BluetoothDevice?,
         isBackground: Boolean,
         scanTimeout: Duration,
+        scanProfile: ScanProfile?,
+        connectTimeout: Duration,
+        connectAttempts: Int,
     ): SyncOutcome {
         if (!hasBlePermissions()) {
             setStage(bleName, BottleSyncStage.Failed("Bluetooth permissions not granted", isTransient = false))
@@ -575,17 +589,42 @@ class BottleSyncCoordinator(
                 }
             }
 
-            // Standard path: scan (if needed) and open a fresh GATT connection.
+            // Standard path: connect directly if a fresh device handle was given (with RPA-rotation
+            // fallback to a quick scan), otherwise scan and open a fresh GATT connection.
             if (bleResult == null) {
-                val targetDevice: BluetoothDevice = if (knownDevice != null) {
-                    knownDevice
-                } else {
+                var freshClient: BottleGattClient? = null
+                if (knownDevice != null) {
+                    setStage(bleName, BottleSyncStage.Connecting)
+                    setBleActivity(bleName, "Connecting…")
+                    freshClient = try {
+                        BottleGattClient.connect(
+                            context = appContext,
+                            device = knownDevice,
+                            timeout = minOf(connectTimeout, 3.5.seconds),
+                            maxAttempts = 1,
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (be: BleException) {
+                        Log.i(
+                            TAG,
+                            "Direct connect to cached RPA ${knownDevice.address} failed (${be.message}); falling back to quick scan"
+                        )
+                        null
+                    }
+                }
+
+                if (freshClient == null) {
                     setStage(bleName, BottleSyncStage.Scanning)
                     setBleActivity(bleName, "Scanning…")
-                    val scanned: ScannedBottle? = if (isBackground) {
-                        bleScanner.findBottleBackground(bleName)
-                    } else {
-                        bleScanner.findBottle(
+                    val scanned: ScannedBottle? = when {
+                        scanProfile != null -> bleScanner.findBottle(
+                            targetBleName = bleName,
+                            timeout = scanTimeout,
+                            profile = scanProfile,
+                        )
+                        isBackground -> bleScanner.findBottleBackground(bleName)
+                        else -> bleScanner.findBottle(
                             targetBleName = bleName,
                             timeout = scanTimeout,
                             profile = ScanProfile.LOW_LATENCY,
@@ -598,12 +637,17 @@ class BottleSyncCoordinator(
                     }
                     // Brief settle after stopScan avoids transient GATT 133/147 on Android BT stacks.
                     delay(150)
-                    scanned.device
+
+                    setStage(bleName, BottleSyncStage.Connecting)
+                    setBleActivity(bleName, "Connecting…")
+                    freshClient = BottleGattClient.connect(
+                        context = appContext,
+                        device = scanned.device,
+                        timeout = connectTimeout,
+                        maxAttempts = connectAttempts,
+                    )
                 }
 
-                setStage(bleName, BottleSyncStage.Connecting)
-                setBleActivity(bleName, "Connecting…")
-                val freshClient = BottleGattClient.connect(appContext, targetDevice)
                 _connectedBottles.update { it + bleName }
                 _negotiatedMtus.update { it + (bleName to freshClient.negotiatedMtu) }
                 bleResult = executeBleExchange(
@@ -686,7 +730,10 @@ class BottleSyncCoordinator(
             setStage(bleName, BottleSyncStage.ReadingInfo)
 
             val battery = client.readBatteryPercent()
-            val needsStaticMetadata = !isWarmReuse || baseBottle.firmwareRevision == null || baseBottle.serialHex == null
+            val hasStaticMetadata = baseBottle.firmwareRevision != null &&
+                baseBottle.serialHex != null &&
+                baseBottle.bottleSizeMl > 0
+            val needsStaticMetadata = (!isWarmReuse && !isBackground) || !hasStaticMetadata
             val firmware = if (needsStaticMetadata) client.readFirmwareRevision() else null
             val serial = if (needsStaticMetadata) client.readSerialNumber() else null
             val tofSettings = if (needsStaticMetadata) client.getTofSettings() else null

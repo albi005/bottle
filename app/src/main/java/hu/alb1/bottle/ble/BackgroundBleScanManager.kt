@@ -168,13 +168,15 @@ class BackgroundBleScanManager(
     companion object {
         private const val TAG = "BackgroundBleScanMgr"
         private const val REQUEST_CODE = 4201
-        private const val MAX_HARDWARE_BATCH_DELAY_MIN = 30
+        private const val MIN_HARDWARE_BATCH_DELAY_MIN = 5
+        private const val MAX_HARDWARE_BATCH_DELAY_MIN = 15
 
         /**
-         * Caps hardware SRAM batch delay at 30 minutes so returning near your bottle after being
-         * away still syncs promptly once cooldown has elapsed, while keeping AP wakeups tiny.
+         * Uses half the sync interval capped at 15 minutes for hardware SRAM batching so Android
+         * Doze alarm deferral and phase mismatch after foreground syncs don't stretch a 60m
+         * cooldown into 90–120 minutes, while keeping AP wakeups ultra-cheap.
          */
         internal fun computeBatchDelayMs(intervalMinutes: Int): Long =
-            intervalMinutes.coerceIn(15, MAX_HARDWARE_BATCH_DELAY_MIN) * 60_000L
+            (intervalMinutes / 2).coerceIn(MIN_HARDWARE_BATCH_DELAY_MIN, MAX_HARDWARE_BATCH_DELAY_MIN) * 60_000L
     }
 }

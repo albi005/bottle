@@ -9,6 +9,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import hu.alb1.bottle.BottleApplication
+import java.time.LocalTime
 import java.util.concurrent.TimeUnit
 
 class SyncWorker(
@@ -21,6 +22,13 @@ class SyncWorker(
         if (!container.syncCoordinator.hasBlePermissions()) {
             Log.w(TAG, "Skipping background sync: missing BLE permissions")
             return Result.failure()
+        }
+
+        val prefs = container.appPreferences.state.value
+        val currentHour = LocalTime.now().hour
+        if (prefs.quietHoursEnabled && BlePresenceReceiver.isQuietHour(currentHour)) {
+            Log.d(TAG, "Skipping periodic WorkManager sync during quiet hours ($currentHour:xx)")
+            return Result.success()
         }
 
         val outcomes = container.syncCoordinator.syncAllPairedBottles(isBackground = true)
