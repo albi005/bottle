@@ -1,0 +1,579 @@
+package hu.alb1.bottle.ble
+
+import android.Manifest
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattConnectionSettings
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.content.Context
+import android.os.Build
+import android.util.Log
+import androidx.annotation.RequiresPermission
+import com.squareup.wire.AnyMessage
+import com.squareup.wire.Message
+import com.squareup.wire.ProtoAdapter
+import hu.alb1.bottle.proto.CapBleRequest
+import hu.alb1.bottle.proto.CapBleResponse
+import hu.alb1.bottle.proto.CapEnumLogQuerySearchAlgo
+import hu.alb1.bottle.proto.CapEnumResponseCode
+import hu.alb1.bottle.proto.CapLogQuery
+import hu.alb1.bottle.proto.CapTofLog
+import hu.alb1.bottle.proto.CapTofSettings
+import hu.alb1.bottle.proto.CapTofState
+import hu.alb1.bottle.proto.RequestGetCapTofLog
+import hu.alb1.bottle.proto.RequestGetCapTofSettings
+import hu.alb1.bottle.proto.RequestGetCapTofState
+import hu.alb1.bottle.proto.ResponseGetCapTofLog
+import hu.alb1.bottle.proto.ResponseGetCapTofSettings
+import hu.alb1.bottle.proto.ResponseGetCapTofState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+enum class GattConnectionState {
+    CONNECTING,
+    CONNECTED,
+    DISCONNECTED,
+}
+
+/**
+ * Fully async, leak-proof BLE GATT client for LARQ caps.
+ *
+ * Design guarantees:
+ * - Always closes native [BluetoothGatt] handles via [close] (use with `.use { ... }`).
+ * - Monitors disconnects continuously and immediately fails any pending GATT or RPC operation.
+ * - Serializes GATT operations with a [Mutex] to obey Android's one-op-at-a-time GATT contract.
+ * - Matches protobuf responses by `requestId` and checks `CapEnumResponseCode.RESPONSE_CODE_SUCCESS`.
+ */
+class BottleGattClient private constructor(
+    private val gatt: BluetoothGatt,
+    private val callback: InternalCallback,
+) : AutoCloseable {
+
+    private val closed = AtomicBoolean(false)
+    private val gattOpMutex = Mutex()
+    private val rpcMutex = Mutex()
+    private val requestIdCounter = AtomicInteger(1)
+
+    val connectionState: StateFlow<GattConnectionState> = callback.connectionState.asStateFlow()
+
+    private lateinit var rxChar: BluetoothGattCharacteristic
+    private lateinit var txChar: BluetoothGattCharacteristic
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun initialize() {
+        // Negotiate MTU > 182 bytes so multi-entry CapBleResponse protobufs fit in a single packet.
+        runCatching { requestMtu(TARGET_MTU) }
+            .onFailure { Log.w(TAG, "MTU request skipped/failed: ${it.message}") }
+
+        discoverServices()
+
+        val nus = gatt.getService(BleIdentifiers.NORDIC_UART_SERVICE)
+            ?: throw BleException.ProtocolError("Nordic UART Service not found on device")
+        rxChar = nus.getCharacteristic(BleIdentifiers.UART_RX_CHAR)
+            ?: throw BleException.ProtocolError("NUS RX characteristic not found")
+        txChar = nus.getCharacteristic(BleIdentifiers.UART_TX_CHAR)
+            ?: throw BleException.ProtocolError("NUS TX characteristic not found")
+
+        enableNotifications(txChar)
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun requestMtu(mtu: Int): Int = gattOpMutex.withLock {
+        ensureConnected()
+        val deferred = CompletableDeferred<Int>()
+        callback.pendingMtu.set(deferred)
+        try {
+            if (!gatt.requestMtu(mtu)) {
+                throw BleException.OperationFailed("requestMtu", GattStatus(BluetoothGatt.GATT_FAILURE))
+            }
+            awaitWithTimeout("requestMtu", GATT_OP_TIMEOUT) { deferred.await() }
+        } finally {
+            callback.pendingMtu.compareAndSet(deferred, null)
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun discoverServices() = gattOpMutex.withLock {
+        ensureConnected()
+        val deferred = CompletableDeferred<Unit>()
+        callback.pendingServices.set(deferred)
+        try {
+            if (!gatt.discoverServices()) {
+                throw BleException.OperationFailed("discoverServices", GattStatus(BluetoothGatt.GATT_FAILURE))
+            }
+            awaitWithTimeout("discoverServices", GATT_OP_TIMEOUT) { deferred.await() }
+        } finally {
+            callback.pendingServices.compareAndSet(deferred, null)
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun enableNotifications(characteristic: BluetoothGattCharacteristic) =
+        gattOpMutex.withLock {
+            ensureConnected()
+            if (!gatt.setCharacteristicNotification(characteristic, true)) {
+                throw BleException.OperationFailed(
+                    "setCharacteristicNotification",
+                    GattStatus(BluetoothGatt.GATT_FAILURE)
+                )
+            }
+            val cccd = characteristic.getDescriptor(BleIdentifiers.CCCD)
+                ?: throw BleException.ProtocolError("CCCD descriptor missing on TX characteristic")
+
+            val deferred = CompletableDeferred<Unit>()
+            callback.pendingDescriptorWrite.set(deferred)
+            try {
+                val rc = gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                if (rc != BluetoothStatusCodes.SUCCESS) {
+                    throw BleException.OperationFailed("writeDescriptor(CCCD)", GattStatus(rc))
+                }
+                awaitWithTimeout("writeDescriptor(CCCD)", GATT_OP_TIMEOUT) { deferred.await() }
+            } finally {
+                callback.pendingDescriptorWrite.compareAndSet(deferred, null)
+            }
+        }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun readCharacteristic(serviceUuid: UUID, charUuid: UUID): ByteArray? =
+        gattOpMutex.withLock {
+            ensureConnected()
+            val characteristic = gatt.getService(serviceUuid)?.getCharacteristic(charUuid)
+                ?: return@withLock null
+            val deferred = CompletableDeferred<ByteArray>()
+            callback.pendingRead.set(deferred)
+            try {
+                if (!gatt.readCharacteristic(characteristic)) {
+                    throw BleException.OperationFailed("readCharacteristic($charUuid)", GattStatus(BluetoothGatt.GATT_FAILURE))
+                }
+                awaitWithTimeout("readCharacteristic($charUuid)", GATT_OP_TIMEOUT) { deferred.await() }
+            } finally {
+                callback.pendingRead.compareAndSet(deferred, null)
+            }
+        }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun readBatteryPercent(): Int? = runCatching {
+        readCharacteristic(BleIdentifiers.BATTERY_SERVICE, BleIdentifiers.BATTERY_LEVEL_CHAR)
+            ?.firstOrNull()
+            ?.toInt()
+            ?.and(0xFF)
+    }.onFailure {
+        Log.w(TAG, "Failed to read battery level: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun readFirmwareRevision(): String? = runCatching {
+        readCharacteristic(BleIdentifiers.DEVICE_INFORMATION_SERVICE, BleIdentifiers.FIRMWARE_REVISION_CHAR)
+            ?.toString(Charsets.UTF_8)
+            ?.trim('\u0000', ' ', '\r', '\n')
+            ?.takeIf { it.isNotEmpty() }
+    }.onFailure {
+        Log.w(TAG, "Failed to read firmware revision: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun readSerialNumber(): String? = runCatching {
+        readCharacteristic(BleIdentifiers.DEVICE_INFORMATION_SERVICE, BleIdentifiers.SERIAL_NUMBER_CHAR)
+            ?.toString(Charsets.UTF_8)
+            ?.trim('\u0000', ' ', '\r', '\n')
+            ?.takeIf { it.isNotEmpty() }
+    }.onFailure {
+        Log.w(TAG, "Failed to read serial number: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun <Req : Message<Req, *>, Resp : Message<Resp, *>> rpc(
+        request: Req,
+        responseAdapter: ProtoAdapter<Resp>,
+        timeout: Duration = RPC_TIMEOUT,
+    ): Resp = rpcMutex.withLock {
+        ensureConnected()
+        val requestId = requestIdCounter.getAndIncrement()
+        val payload = CapBleRequest(
+            requestId = requestId,
+            body = AnyMessage.pack(request),
+        ).encode()
+
+        val responseDeferred = CompletableDeferred<CapBleResponse>()
+        supervisorScope {
+            // UNDISPATCHED guarantees txNotifications is subscribed before writeRx() transmits.
+            val collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    callback.txNotifications.first { bytes ->
+                        val parsed = runCatching { CapBleResponse.ADAPTER.decode(bytes) }
+                            .onFailure { Log.w(TAG, "Ignoring undecodable NUS packet: ${it.message}") }
+                            .getOrNull()
+                        if (parsed != null && parsed.requestId == requestId) {
+                            responseDeferred.complete(parsed)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } catch (t: Throwable) {
+                    responseDeferred.completeExceptionally(t)
+                }
+            }
+
+            val disconnectJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                callback.disconnectEvent.await()
+                responseDeferred.completeExceptionally(
+                    BleException.Disconnected(callback.lastDisconnectStatus)
+                )
+            }
+
+            try {
+                writeRx(payload)
+                val response = awaitWithTimeout("RPC(id=$requestId)", timeout) {
+                    responseDeferred.await()
+                }
+                if (response.code != CapEnumResponseCode.RESPONSE_CODE_SUCCESS) {
+                    throw BleException.ProtocolError(
+                        "Cap returned ${response.code} for requestId=$requestId"
+                    )
+                }
+                val body = response.body
+                    ?: throw BleException.ProtocolError("Cap returned empty body for requestId=$requestId")
+                try {
+                    body.unpack(responseAdapter)
+                } catch (t: Throwable) {
+                    throw BleException.ProtocolError("Failed to unpack ${responseAdapter.typeUrl}", t)
+                }
+            } finally {
+                collectorJob.cancel()
+                disconnectJob.cancel()
+            }
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private suspend fun writeRx(payload: ByteArray) = gattOpMutex.withLock {
+        ensureConnected()
+        val writeType = if (
+            (rxChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        ) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
+
+        val deferred = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) {
+            CompletableDeferred<Unit>().also { callback.pendingWrite.set(it) }
+        } else {
+            null
+        }
+
+        try {
+            val rc = gatt.writeCharacteristic(rxChar, payload, writeType)
+            if (rc != BluetoothStatusCodes.SUCCESS) {
+                throw BleException.OperationFailed("writeCharacteristic(RX)", GattStatus(rc))
+            }
+            if (deferred != null) {
+                awaitWithTimeout("writeCharacteristic(RX)", GATT_OP_TIMEOUT) { deferred.await() }
+            }
+        } finally {
+            if (deferred != null) {
+                callback.pendingWrite.compareAndSet(deferred, null)
+            }
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun getTofSettings(): CapTofSettings? = runCatching {
+        rpc(RequestGetCapTofSettings(), ResponseGetCapTofSettings.ADAPTER).settings
+    }.onFailure {
+        Log.w(TAG, "getTofSettings failed: ${it.message}")
+    }.getOrNull()
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun getTofState(): CapTofState? = runCatching {
+        rpc(RequestGetCapTofState(), ResponseGetCapTofState.ADAPTER).state
+    }.onFailure {
+        Log.w(TAG, "getTofState failed: ${it.message}")
+    }.getOrNull()
+
+    /**
+     * Incrementally fetches all ToF log entries newer than [fromTimestamp] (non-inclusive),
+     * streaming each page to [onBatch] as soon as it arrives.
+     *
+     * Guards against non-advancing firmware timestamps to prevent infinite loops.
+     */
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun fetchTofLogs(
+        fromTimestamp: Long,
+        batchSize: Int = DEFAULT_LOG_BATCH_SIZE,
+        onBatch: suspend (List<CapTofLog>) -> Unit,
+    ): Int {
+        var cursor = fromTimestamp
+        var totalFetched = 0
+
+        while (true) {
+            val response = rpc(
+                request = RequestGetCapTofLog(
+                    query = CapLogQuery(
+                        fromTimestamp = cursor,
+                        limit = batchSize,
+                        algo = CapEnumLogQuerySearchAlgo.SEARCH_ALGO_TIMESTAMP,
+                    )
+                ),
+                responseAdapter = ResponseGetCapTofLog.ADAPTER,
+            )
+
+            val items = response.items
+            if (items.isEmpty()) break
+
+            onBatch(items)
+            totalFetched += items.size
+
+            if (items.size < batchSize) break
+
+            val nextCursor = items.maxOf { it.timestamp }
+            if (nextCursor <= cursor) {
+                Log.w(TAG, "ToF log cursor did not advance ($nextCursor <= $cursor); stopping pagination")
+                break
+            }
+            cursor = nextCursor
+        }
+
+        return totalFetched
+    }
+
+    private fun ensureConnected() {
+        if (closed.get() || callback.connectionState.value != GattConnectionState.CONNECTED) {
+            throw BleException.Disconnected(callback.lastDisconnectStatus)
+        }
+    }
+
+    private suspend fun <T> awaitWithTimeout(op: String, timeout: Duration, block: suspend () -> T): T =
+        try {
+            withTimeout(timeout) { block() }
+        } catch (_: TimeoutCancellationException) {
+            throw BleException.Timeout(op)
+        }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        callback.failAllPending(BleException.Disconnected(GattStatus(BluetoothGatt.GATT_SUCCESS)))
+        runCatching { gatt.disconnect() }
+        runCatching { gatt.close() }
+        Log.d(TAG, "Closed BluetoothGatt for ${gatt.device.address}")
+    }
+
+    private class InternalCallback : BluetoothGattCallback() {
+        val connectionState = MutableStateFlow(GattConnectionState.CONNECTING)
+        val connectedDeferred = CompletableDeferred<BluetoothGatt>()
+        val disconnectEvent = CompletableDeferred<GattStatus>()
+        @Volatile
+        var lastDisconnectStatus: GattStatus = GattStatus(BluetoothGatt.GATT_SUCCESS)
+
+        val pendingMtu = AtomicReference<CompletableDeferred<Int>?>(null)
+        val pendingServices = AtomicReference<CompletableDeferred<Unit>?>(null)
+        val pendingRead = AtomicReference<CompletableDeferred<ByteArray>?>(null)
+        val pendingWrite = AtomicReference<CompletableDeferred<Unit>?>(null)
+        val pendingDescriptorWrite = AtomicReference<CompletableDeferred<Unit>?>(null)
+
+        val txNotifications = MutableSharedFlow<ByteArray>(
+            replay = 0,
+            extraBufferCapacity = 32,
+            onBufferOverflow = BufferOverflow.SUSPEND,
+        )
+
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            val gattStatus = GattStatus(status)
+            Log.d(TAG, "onConnectionStateChange state=$newState status=$gattStatus")
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    if (gattStatus.isSuccess) {
+                        connectionState.value = GattConnectionState.CONNECTED
+                        connectedDeferred.complete(gatt)
+                    } else {
+                        connectionState.value = GattConnectionState.DISCONNECTED
+                        lastDisconnectStatus = gattStatus
+                        val ex = BleException.ConnectionFailed(gattStatus)
+                        connectedDeferred.completeExceptionally(ex)
+                        disconnectEvent.complete(gattStatus)
+                        failAllPending(ex)
+                    }
+                }
+
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    connectionState.value = GattConnectionState.DISCONNECTED
+                    lastDisconnectStatus = gattStatus
+                    val ex = if (!connectedDeferred.isCompleted) {
+                        BleException.ConnectionFailed(gattStatus)
+                    } else {
+                        BleException.Disconnected(gattStatus)
+                    }
+                    connectedDeferred.completeExceptionally(ex)
+                    disconnectEvent.complete(gattStatus)
+                    failAllPending(ex)
+                }
+
+                else -> {
+                    Log.v(TAG, "Ignoring transitional connection state $newState")
+                }
+            }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            val gattStatus = GattStatus(status)
+            Log.d(TAG, "onMtuChanged mtu=$mtu status=$gattStatus")
+            val pending = pendingMtu.getAndSet(null) ?: return
+            if (gattStatus.isSuccess) {
+                pending.complete(mtu)
+            } else {
+                pending.completeExceptionally(BleException.OperationFailed("requestMtu", gattStatus))
+            }
+        }
+
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            val gattStatus = GattStatus(status)
+            val pending = pendingServices.getAndSet(null) ?: return
+            if (gattStatus.isSuccess) {
+                pending.complete(Unit)
+            } else {
+                pending.completeExceptionally(BleException.OperationFailed("discoverServices", gattStatus))
+            }
+        }
+
+        override fun onCharacteristicRead(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int,
+        ) {
+            val gattStatus = GattStatus(status)
+            val pending = pendingRead.getAndSet(null) ?: return
+            if (gattStatus.isSuccess) {
+                pending.complete(value)
+            } else {
+                pending.completeExceptionally(BleException.OperationFailed("readCharacteristic", gattStatus))
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            val gattStatus = GattStatus(status)
+            val pending = pendingWrite.getAndSet(null) ?: return
+            if (gattStatus.isSuccess) {
+                pending.complete(Unit)
+            } else {
+                pending.completeExceptionally(BleException.OperationFailed("writeCharacteristic", gattStatus))
+            }
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
+        ) {
+            val gattStatus = GattStatus(status)
+            val pending = pendingDescriptorWrite.getAndSet(null) ?: return
+            if (gattStatus.isSuccess) {
+                pending.complete(Unit)
+            } else {
+                pending.completeExceptionally(BleException.OperationFailed("writeDescriptor", gattStatus))
+            }
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            if (characteristic.uuid == BleIdentifiers.UART_TX_CHAR) {
+                // Copy bytes defensively in case Android reuses the buffer across callbacks.
+                if (!txNotifications.tryEmit(value.copyOf())) {
+                    Log.w(TAG, "Dropped NUS TX notification due to full buffer")
+                }
+            }
+        }
+
+        fun failAllPending(ex: Throwable) {
+            pendingMtu.getAndSet(null)?.completeExceptionally(ex)
+            pendingServices.getAndSet(null)?.completeExceptionally(ex)
+            pendingRead.getAndSet(null)?.completeExceptionally(ex)
+            pendingWrite.getAndSet(null)?.completeExceptionally(ex)
+            pendingDescriptorWrite.getAndSet(null)?.completeExceptionally(ex)
+        }
+    }
+
+    companion object {
+        private const val TAG = "BottleGattClient"
+        private const val TARGET_MTU = 247
+        const val DEFAULT_LOG_BATCH_SIZE = 6
+        private val CONNECT_TIMEOUT = 15.seconds
+        private val GATT_OP_TIMEOUT = 8.seconds
+        private val RPC_TIMEOUT = 6.seconds
+
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        private val gattCallbackExecutor = Dispatchers.IO.limitedParallelism(1).asExecutor()
+
+        @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        suspend fun connect(
+            context: Context,
+            device: BluetoothDevice,
+            timeout: Duration = CONNECT_TIMEOUT,
+        ): BottleGattClient {
+            val callback = InternalCallback()
+            val gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
+                device.connectGatt(
+                    BluetoothGattConnectionSettings.Builder().build(),
+                    gattCallbackExecutor,
+                    callback,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                device.connectGatt(
+                    context.applicationContext,
+                    false,
+                    callback,
+                    BluetoothDevice.TRANSPORT_LE,
+                )
+            } ?: throw BleException.ConnectionFailed(GattStatus(BluetoothGatt.GATT_FAILURE))
+
+            val client = BottleGattClient(gatt, callback)
+            try {
+                withTimeout(timeout) {
+                    callback.connectedDeferred.await()
+                }
+                client.initialize()
+                return client
+            } catch (t: Throwable) {
+                client.close()
+                if (t is TimeoutCancellationException) {
+                    throw BleException.Timeout("connectGatt")
+                }
+                throw t
+            }
+        }
+    }
+}

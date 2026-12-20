@@ -1,39 +1,52 @@
-@file:OptIn(ExperimentalTime::class)
-
 package hu.alb1.bottle
 
 import android.app.Application
 import android.bluetooth.BluetoothManager
 import androidx.core.content.getSystemService
-import androidx.health.connect.client.HealthConnectClient
 import androidx.room.Room
-import dagger.hilt.android.HiltAndroidApp
+import hu.alb1.bottle.ble.BleScanner
 import hu.alb1.bottle.data.AppDatabase
+import hu.alb1.bottle.health.HealthConnectSyncer
+import hu.alb1.bottle.sync.BottleSyncCoordinator
+import hu.alb1.bottle.sync.SyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import kotlin.time.ExperimentalTime
 
-@HiltAndroidApp
+class AppContainer(application: Application) {
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    val database: AppDatabase = Room.databaseBuilder(
+        application.applicationContext,
+        AppDatabase::class.java,
+        "bottle.db",
+    )
+        .addMigrations(AppDatabase.MIGRATION_1_2)
+        .build()
+
+    val bleScanner: BleScanner = BleScanner(
+        bluetoothManager = application.getSystemService<BluetoothManager>(),
+    )
+
+    val healthConnectSyncer: HealthConnectSyncer = HealthConnectSyncer(application.applicationContext)
+
+    val syncCoordinator: BottleSyncCoordinator = BottleSyncCoordinator(
+        appContext = application.applicationContext,
+        appScope = appScope,
+        bleScanner = bleScanner,
+        bottleDao = database.bottleDao(),
+        tofLogDao = database.tofLogDao(),
+        healthConnectSyncer = healthConnectSyncer,
+    )
+}
+
 class BottleApplication : Application() {
-    val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val appViewModel = AppViewModel(applicationScope, this)
-    lateinit var bleScanner: BleScanner
-    lateinit var syncService: SyncService
-    lateinit var db: AppDatabase
-    lateinit var healthConnectClient: HealthConnectClient
+    lateinit var container: AppContainer
+        private set
 
     override fun onCreate() {
         super.onCreate()
-        bleScanner = BleScanner(getSystemService<BluetoothManager>()!!)
-        syncService = SyncService(appViewModel, bleScanner)
-        applicationScope.launch { syncService.loop() }
-        db = Room.databaseBuilder(
-            applicationContext,
-            AppDatabase::class.java, "bottle.db"
-        ).fallbackToDestructiveMigration(true)
-        .build()
-        healthConnectClient = HealthConnectClient.getOrCreate(this)
+        container = AppContainer(this)
+        SyncWorker.schedulePeriodic(this)
     }
 }

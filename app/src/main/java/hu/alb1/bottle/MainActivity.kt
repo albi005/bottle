@@ -1,131 +1,141 @@
 package hu.alb1.bottle
 
 import android.Manifest
-import android.content.pm.PackageManager
+import android.companion.AssociationInfo
+import android.companion.CompanionDeviceManager
+import android.content.IntentSender
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.tooling.preview.PreviewScreenSizes
-import androidx.work.Constraints
-import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.PeriodicWorkRequestBuilder
-import androidx.work.WorkManager
-import dagger.hilt.android.AndroidEntryPoint
-import hu.alb1.bottle.ui.page.DeviceListPage
+import androidx.core.content.getSystemService
+import androidx.health.connect.client.PermissionController
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.paging.compose.collectAsLazyPagingItems
+import hu.alb1.bottle.ble.BleScanner
+import hu.alb1.bottle.health.HealthConnectSyncer
+import hu.alb1.bottle.ui.BottleScreen
+import hu.alb1.bottle.ui.MainViewModel
 import hu.alb1.bottle.ui.theme.BottleTheme
-import kotlin.time.Duration.Companion.hours
-import kotlin.time.toJavaDuration
 
-const val SYNC_WORK_NAME = "bottleSync"
-
-@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
-    val havePermissions = mutableStateOf(false)
+
+    private val viewModel: MainViewModel by viewModels {
+        MainViewModel.factory((application as BottleApplication).container)
+    }
+
+    private val blePermissionsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            viewModel.refreshSystemState()
+            if (viewModel.uiState.value.hasBlePermissions) {
+                viewModel.onForegroundStarted()
+            }
+        }
+
+    private val healthPermissionsLauncher =
+        registerForActivityResult(PermissionController.createRequestPermissionResultContract()) {
+            viewModel.onHealthPermissionsUpdated()
+        }
+
+    private val companionAssociationLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                val assoc = result.data?.getParcelableExtra(
+                    CompanionDeviceManager.EXTRA_ASSOCIATION,
+                    AssociationInfo::class.java,
+                )
+                if (assoc != null) {
+                    viewModel.pairCompanionAssociation(assoc)
+                }
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
         setContent {
-            if (havePermissions.value) {
-                LaunchedEffect(true) {
-                    val app = application as BottleApplication
-                    app.syncService.registerOwner(SyncOwnerKind.Ui)
+            val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+            val pagedLogs = viewModel.pagedLogs.collectAsLazyPagingItems()
+
+            LifecycleStartEffect(Unit) {
+                viewModel.onForegroundStarted()
+                onStopOrDispose {
+                    viewModel.stopDiscoveryScan()
                 }
             }
 
             BottleTheme {
-                BottleApp()
-            }
-        }
-
-        havePermissions.value =
-            checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
-            && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-        if (!havePermissions.value)
-            requestPermissions(
-                arrayOf(
-                    Manifest.permission.BLUETOOTH_SCAN,
-                    Manifest.permission.BLUETOOTH_CONNECT
-                ), 67
-            )
-
-        WorkManager.getInstance(this)
-            .enqueueUniquePeriodicWork(
-                SYNC_WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
-                PeriodicWorkRequestBuilder<SyncWorker>(6.hours.toJavaDuration())
-                    .setConstraints(
-                        Constraints.Builder()
-                            .setRequiresBatteryNotLow(true)
-                            .build()
-                    )
-                    .build()
-            )
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String?>,
-        grantResults: IntArray,
-        deviceId: Int
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults, deviceId)
-
-        if (grantResults.all { it == PackageManager.PERMISSION_GRANTED })
-            havePermissions.value = true
-    }
-}
-
-@PreviewScreenSizes
-@Composable
-fun BottleApp() {
-    var currentDestination by rememberSaveable { mutableStateOf(AppDestinations.HOME) }
-
-    NavigationSuiteScaffold(
-        navigationSuiteItems = {
-            AppDestinations.entries.forEach {
-                item(
-                    icon = {
-                        Icon(
-                            painterResource(it.icon),
-                            contentDescription = it.label
-                        )
-                    },
-                    label = { Text(it.label) },
-                    selected = it == currentDestination,
-                    onClick = { currentDestination = it }
+                BottleScreen(
+                    uiState = uiState,
+                    pagedLogs = pagedLogs,
+                    onRequestBlePermissions = ::requestBlePermissions,
+                    onRequestHealthPermissions = ::requestHealthPermissions,
+                    onLaunchCompanionPicker = ::launchCompanionAssociation,
+                    onStartDiscoveryScan = viewModel::startDiscoveryScan,
+                    onStopDiscoveryScan = viewModel::stopDiscoveryScan,
+                    onPairScannedBottle = viewModel::pairScannedBottle,
+                    onSelectBottle = viewModel::selectBottle,
+                    onSyncBottle = viewModel::syncBottle,
+                    onSyncHealthConnectOnly = viewModel::syncHealthConnectOnly,
+                    onUnpairBottle = viewModel::unpairBottle,
                 )
             }
         }
-    ) {
-        Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-            DeviceListPage(
-                modifier = Modifier.padding(innerPadding)
-            )
+
+        if (!(application as BottleApplication).container.syncCoordinator.hasBlePermissions()) {
+            requestBlePermissions()
         }
     }
-}
 
-enum class AppDestinations(
-    val label: String,
-    val icon: Int,
-) {
-    HOME("Home", R.drawable.ic_home),
-    FAVORITES("Favorites", R.drawable.ic_favorite),
-    PROFILE("Profile", R.drawable.ic_account_box),
+    private fun requestBlePermissions() {
+        blePermissionsLauncher.launch(
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            )
+        )
+    }
+
+    private fun requestHealthPermissions() {
+        runCatching {
+            healthPermissionsLauncher.launch(HealthConnectSyncer.ALL_PERMISSIONS)
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to launch Health Connect permission dialog: ${err.message}")
+        }
+    }
+
+    private fun launchCompanionAssociation() {
+        val cdm = getSystemService<CompanionDeviceManager>() ?: return
+        val request = BleScanner.buildCompanionAssociationRequest()
+        cdm.associate(
+            request,
+            mainExecutor,
+            object : CompanionDeviceManager.Callback() {
+                override fun onAssociationPending(intentSender: IntentSender) {
+                    companionAssociationLauncher.launch(
+                        IntentSenderRequest.Builder(intentSender).build()
+                    )
+                }
+
+                override fun onAssociationCreated(associationInfo: AssociationInfo) {
+                    viewModel.pairCompanionAssociation(associationInfo)
+                }
+
+                override fun onFailure(error: CharSequence?) {
+                    Log.w(TAG, "Companion association failed: $error")
+                }
+            },
+        )
+    }
+
+    companion object {
+        private const val TAG = "MainActivity"
+    }
 }
