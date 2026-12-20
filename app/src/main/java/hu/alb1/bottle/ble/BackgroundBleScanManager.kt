@@ -43,7 +43,7 @@ class BackgroundBleScanManager(
     private val appPreferences: AppPreferences,
 ) {
     private val registrationMutex = Mutex()
-    private var registeredBottleNames: Set<String>? = null
+    private var registeredConfig: Pair<Set<String>, Long>? = null
 
     private val _isRegistered = MutableStateFlow(false)
     val isRegistered: StateFlow<Boolean> = _isRegistered.asStateFlow()
@@ -62,8 +62,8 @@ class BackgroundBleScanManager(
 
     @SuppressLint("MissingPermission")
     suspend fun syncRegistration(force: Boolean = false) = registrationMutex.withLock {
-        val enabled = appPreferences.state.value.instantBackgroundScanEnabled
-        if (!enabled) {
+        val prefs = appPreferences.state.value
+        if (!prefs.instantBackgroundScanEnabled) {
             stopLocked()
             return@withLock
         }
@@ -74,7 +74,7 @@ class BackgroundBleScanManager(
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) {
             _isRegistered.value = false
-            registeredBottleNames = null
+            registeredConfig = null
             return@withLock
         }
 
@@ -82,7 +82,7 @@ class BackgroundBleScanManager(
         val scanner = if (adapter != null && adapter.isEnabled) adapter.bluetoothLeScanner else null
         if (scanner == null) {
             _isRegistered.value = false
-            registeredBottleNames = null
+            registeredConfig = null
             return@withLock
         }
 
@@ -93,7 +93,13 @@ class BackgroundBleScanManager(
         }
 
         val targetNames = bottles.map { it.bleName }.toSet()
-        if (!force && _isRegistered.value && registeredBottleNames == targetNames) {
+        val reportDelayMs = if (adapter?.isOffloadedScanBatchingSupported == true) {
+            computeBatchDelayMs(prefs.backgroundSyncIntervalMinutes)
+        } else {
+            0L
+        }
+        val desiredConfig = targetNames to reportDelayMs
+        if (!force && _isRegistered.value && registeredConfig == desiredConfig) {
             return@withLock
         }
 
@@ -102,12 +108,6 @@ class BackgroundBleScanManager(
                 .setServiceUuid(ParcelUuid(BleIdentifiers.DEVICE_INFORMATION_SERVICE))
                 .setDeviceName(bottle.bleName)
                 .build()
-        }
-
-        val reportDelayMs = if (adapter?.isOffloadedScanBatchingSupported == true) {
-            BATCH_REPORT_DELAY_MS
-        } else {
-            0L
         }
 
         val settingsBuilder = ScanSettings.Builder()
@@ -131,14 +131,14 @@ class BackgroundBleScanManager(
 
         if (rc == 0) {
             _isRegistered.value = true
-            registeredBottleNames = targetNames
+            registeredConfig = desiredConfig
             Log.i(
                 TAG,
                 "Registered hardware-offloaded passive BLE scan for $targetNames (batchDelayMs=$reportDelayMs)"
             )
         } else {
             _isRegistered.value = false
-            registeredBottleNames = null
+            registeredConfig = null
             Log.w(TAG, "PendingIntent startScan returned error code=$rc")
         }
     }
@@ -161,13 +161,20 @@ class BackgroundBleScanManager(
             }
         }
         _isRegistered.value = false
-        registeredBottleNames = null
+        registeredConfig = null
         Log.d(TAG, "Stopped PendingIntent background BLE scan")
     }
 
     companion object {
         private const val TAG = "BackgroundBleScanMgr"
         private const val REQUEST_CODE = 4201
-        private const val BATCH_REPORT_DELAY_MS = 5 * 60_000L // 5 min hardware SRAM batching
+        private const val MAX_HARDWARE_BATCH_DELAY_MIN = 30
+
+        /**
+         * Caps hardware SRAM batch delay at 30 minutes so returning near your bottle after being
+         * away still syncs promptly once cooldown has elapsed, while keeping AP wakeups tiny.
+         */
+        internal fun computeBatchDelayMs(intervalMinutes: Int): Long =
+            intervalMinutes.coerceIn(15, MAX_HARDWARE_BATCH_DELAY_MIN) * 60_000L
     }
 }

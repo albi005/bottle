@@ -356,6 +356,17 @@ class MainViewModel(
         }
     }
 
+    fun setBackgroundSyncIntervalMinutes(minutes: Int) {
+        container.appPreferences.setBackgroundSyncIntervalMinutes(minutes)
+        viewModelScope.launch {
+            container.backgroundBleScanManager.syncRegistration()
+        }
+    }
+
+    fun setQuietHoursEnabled(enabled: Boolean) {
+        container.appPreferences.setQuietHoursEnabled(enabled)
+    }
+
     @SuppressLint("MissingPermission")
     fun startDiscoveryScan() {
         refreshSystemState()

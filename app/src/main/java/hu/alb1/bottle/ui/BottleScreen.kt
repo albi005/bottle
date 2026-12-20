@@ -123,6 +123,8 @@ fun BottleScreen(
     onRefreshCapSettings: (String) -> Unit,
     onSetDailyGoalMl: (Int) -> Unit,
     onSetInstantBgScan: (Boolean) -> Unit,
+    onSetBgSyncIntervalMinutes: (Int) -> Unit,
+    onSetQuietHoursEnabled: (Boolean) -> Unit,
 ) {
     var showAddSheet by rememberSaveable { mutableStateOf(false) }
     var showBleInspector by rememberSaveable { mutableStateOf(false) }
@@ -292,6 +294,8 @@ fun BottleScreen(
                         onSyncClock = { onSyncClock(selectedBottle.bleName) },
                         onSetDailyGoalMl = onSetDailyGoalMl,
                         onSetInstantBgScan = onSetInstantBgScan,
+                        onSetBgSyncIntervalMinutes = onSetBgSyncIntervalMinutes,
+                        onSetQuietHoursEnabled = onSetQuietHoursEnabled,
                         onRequestHealthPermissions = onRequestHealthPermissions,
                         onPushHealthConnect = { onSyncHealthConnectOnly(selectedBottle.bleName) },
                         onUnpair = { bottleToUnpair = selectedBottle.bleName },
@@ -392,8 +396,11 @@ fun BottleScreen(
                     if (selectedMtu != null) {
                         Text("Negotiated MTU: $selectedMtu bytes", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                     }
+                    val intervalMins = uiState.preferences.backgroundSyncIntervalMinutes
+                    val intervalLabel = if (intervalMins >= 60) "${intervalMins / 60}h" else "${intervalMins}m"
+                    val quietSuffix = if (uiState.preferences.quietHoursEnabled) ", quiet 23–07" else ""
                     Text(
-                        "HW BG Scan: ${if (uiState.isBgScanRegistered) "Armed (Passive)" else "Off"}",
+                        "HW BG Scan: ${if (uiState.isBgScanRegistered) "Armed ($intervalLabel$quietSuffix)" else "Off"}",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                     )

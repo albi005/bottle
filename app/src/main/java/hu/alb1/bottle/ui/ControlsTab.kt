@@ -83,6 +83,8 @@ fun ControlsTab(
     onSyncClock: () -> Unit,
     onSetDailyGoalMl: (Int) -> Unit,
     onSetInstantBgScan: (Boolean) -> Unit,
+    onSetBgSyncIntervalMinutes: (Int) -> Unit,
+    onSetQuietHoursEnabled: (Boolean) -> Unit,
     onRequestHealthPermissions: () -> Unit,
     onPushHealthConnect: () -> Unit,
     onUnpair: () -> Unit,
@@ -128,6 +130,8 @@ fun ControlsTab(
                 busy = busy,
                 onSetDailyGoalMl = onSetDailyGoalMl,
                 onSetInstantBgScan = onSetInstantBgScan,
+                onSetBgSyncIntervalMinutes = onSetBgSyncIntervalMinutes,
+                onSetQuietHoursEnabled = onSetQuietHoursEnabled,
                 onRequestHealthPermissions = onRequestHealthPermissions,
                 onPushHealthConnect = onPushHealthConnect,
             )
@@ -414,6 +418,8 @@ private fun BackgroundAndHealthCard(
     busy: Boolean,
     onSetDailyGoalMl: (Int) -> Unit,
     onSetInstantBgScan: (Boolean) -> Unit,
+    onSetBgSyncIntervalMinutes: (Int) -> Unit,
+    onSetQuietHoursEnabled: (Boolean) -> Unit,
     onRequestHealthPermissions: () -> Unit,
     onPushHealthConnect: () -> Unit,
 ) {
@@ -443,9 +449,9 @@ private fun BackgroundAndHealthCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Instant Background BLE Sync", style = MaterialTheme.typography.bodyMedium)
+                    Text("Passive Background BLE Sync", style = MaterialTheme.typography.bodyMedium)
                     val statusLine = buildString {
-                        append(if (isBgScanRegistered) "Hardware filter active (RPA-safe)" else "Inactive")
+                        append(if (isBgScanRegistered) "Hardware batch filter active" else "Inactive")
                         preferences.lastBackgroundWakeEpochSec?.let {
                             append(" • Last wake ${formatShortTime(it)}")
                         }
@@ -460,6 +466,43 @@ private fun BackgroundAndHealthCard(
                     checked = preferences.instantBackgroundScanEnabled,
                     onCheckedChange = onSetInstantBgScan,
                 )
+            }
+
+            if (preferences.instantBackgroundScanEnabled) {
+                Text(
+                    "Sync Cooldown (while bottle is nearby)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    UserPreferences.BG_INTERVAL_OPTIONS_MINUTES.forEach { mins ->
+                        val label = if (mins >= 60) "${mins / 60}h" else "${mins}m"
+                        FilterChip(
+                            selected = preferences.backgroundSyncIntervalMinutes == mins,
+                            onClick = { onSetBgSyncIntervalMinutes(mins) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Quiet Hours (23:00–07:00)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Pause passive background syncs overnight to save bottle battery.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = preferences.quietHoursEnabled,
+                        onCheckedChange = onSetQuietHoursEnabled,
+                    )
+                }
             }
 
             Text(

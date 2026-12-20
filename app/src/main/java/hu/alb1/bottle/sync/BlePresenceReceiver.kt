@@ -12,6 +12,7 @@ import hu.alb1.bottle.ble.LarqDeviceIdentity
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Instant
+import java.time.LocalTime
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -35,13 +36,24 @@ class BlePresenceReceiver : BroadcastReceiver() {
             ScanResult::class.java,
         ) ?: return
 
-        Log.d(TAG, "PendingIntent BLE broadcast received with ${results.size} scan result(s)")
-
         val app = context.applicationContext as? BottleApplication ?: return
         val container = app.container
+        val prefs = container.appPreferences.state.value
+
+        if (!prefs.instantBackgroundScanEnabled) return
+
+        val currentHour = LocalTime.now().hour
+        if (prefs.quietHoursEnabled && isQuietHour(currentHour)) {
+            Log.d(TAG, "Skipping passive background wake during quiet hours ($currentHour:xx)")
+            return
+        }
+
+        Log.d(TAG, "PendingIntent BLE broadcast received with ${results.size} scan result(s)")
 
         val nowSec = Instant.now().epochSecond
         val nowElapsedNanos = SystemClock.elapsedRealtimeNanos()
+        val cooldownSec = effectiveCooldownSeconds(prefs.backgroundSyncIntervalMinutes)
+
         // Keep the newest ScanResult per bottle so batched results always use the latest RPA MAC.
         val freshestByName = results
             .mapNotNull { sr ->
@@ -60,10 +72,10 @@ class BlePresenceReceiver : BroadcastReceiver() {
 
         val eligible = freshestByName.filter { (bleName, _) ->
             val lastAttempt = container.appPreferences.getLastBgSyncAttemptEpochSec(bleName)
-            nowSec - lastAttempt >= COOLDOWN_SECONDS
+            nowSec - lastAttempt >= cooldownSec
         }
         if (eligible.isEmpty()) {
-            Log.d(TAG, "Skipping background wake (within ${COOLDOWN_SECONDS}s cooldown)")
+            Log.d(TAG, "Skipping background wake (within ${cooldownSec}s cooldown)")
             return
         }
 
@@ -75,7 +87,7 @@ class BlePresenceReceiver : BroadcastReceiver() {
                     for ((bleName, freshestResult) in eligible) {
                         val bottle = container.database.bottleDao().getByName(bleName) ?: continue
                         val lastSynced = bottle.lastSyncedEpochSec ?: 0L
-                        if (nowSec - lastSynced < COOLDOWN_SECONDS) {
+                        if (nowSec - lastSynced < cooldownSec) {
                             Log.d(TAG, "Skipping background wake for $bleName (synced ${nowSec - lastSynced}s ago)")
                             continue
                         }
@@ -104,8 +116,19 @@ class BlePresenceReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "BlePresenceReceiver"
         const val ACTION_BOTTLE_FOUND = "hu.alb1.bottle.action.BLE_BOTTLE_FOUND"
-        // 4 min cooldown (< 5 min hardware batch delay) avoids skipping cycles due to alarm jitter.
-        const val COOLDOWN_SECONDS = 4 * 60L
         private const val FRESH_RESULT_MAX_AGE_MS = 60_000L
+        const val QUIET_START_HOUR = 23
+        const val QUIET_END_HOUR = 7
+
+        /** Returns true during overnight quiet hours (`23:00` through `06:59` local time). */
+        internal fun isQuietHour(hourOfDay: Int): Boolean =
+            hourOfDay >= QUIET_START_HOUR || hourOfDay < QUIET_END_HOUR
+
+        /**
+         * Subtracts a 60s jitter margin from the configured interval so hardware batch alarms
+         * firing a few seconds early don't skip an entire sync cycle.
+         */
+        internal fun effectiveCooldownSeconds(intervalMinutes: Int): Long =
+            (intervalMinutes.coerceAtLeast(15) * 60L) - 60L
     }
 }

@@ -1,5 +1,6 @@
 package hu.alb1.bottle
 
+import hu.alb1.bottle.ble.BackgroundBleScanManager
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.data.BottleEntity
 import hu.alb1.bottle.data.DebugLogCategory
@@ -12,6 +13,7 @@ import hu.alb1.bottle.proto.CapEnumTofTriggerType
 import hu.alb1.bottle.proto.CapEnumUvActivationMode
 import hu.alb1.bottle.proto.CapFaultLog
 import hu.alb1.bottle.proto.CapStateLog
+import hu.alb1.bottle.sync.BlePresenceReceiver
 import hu.alb1.bottle.sync.BottleSyncCoordinator
 import hu.alb1.bottle.ui.MainViewModel
 import org.junit.Assert.assertEquals
@@ -145,5 +147,23 @@ class LarqDeviceIdentityAndHealthTest {
         assertEquals(1, stats.last7Days[5].sipCount) // yesterday
         assertTrue(stats.last7Days[5].totalMl > 250)
         assertEquals(42, stats.totalDebugLogCount)
+    }
+
+    @Test
+    fun `background sync interval, batch delay, and quiet hours behave as expected`() {
+        assertEquals(15 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(15))
+        assertEquals(30 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(30))
+        assertEquals(30 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(60))
+        assertEquals(30 * 60_000L, BackgroundBleScanManager.computeBatchDelayMs(120))
+
+        assertEquals(14 * 60L, BlePresenceReceiver.effectiveCooldownSeconds(15))
+        assertEquals(59 * 60L, BlePresenceReceiver.effectiveCooldownSeconds(60))
+
+        assertTrue(BlePresenceReceiver.isQuietHour(23))
+        assertTrue(BlePresenceReceiver.isQuietHour(0))
+        assertTrue(BlePresenceReceiver.isQuietHour(6))
+        assertFalse(BlePresenceReceiver.isQuietHour(7))
+        assertFalse(BlePresenceReceiver.isQuietHour(14))
+        assertFalse(BlePresenceReceiver.isQuietHour(22))
     }
 }

@@ -100,6 +100,8 @@ class MainActivity : ComponentActivity() {
                     onRefreshCapSettings = viewModel::refreshCapSettings,
                     onSetDailyGoalMl = viewModel::setDailyGoalMl,
                     onSetInstantBgScan = viewModel::setInstantBackgroundScanEnabled,
+                    onSetBgSyncIntervalMinutes = viewModel::setBackgroundSyncIntervalMinutes,
+                    onSetQuietHoursEnabled = viewModel::setQuietHoursEnabled,
                 )
             }
         }
