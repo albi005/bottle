@@ -3,6 +3,7 @@ package hu.alb1.bottle.sync
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
 import android.companion.CompanionDeviceManager
 import android.companion.ObservingDevicePresenceRequest
 import android.content.Context
@@ -253,6 +254,7 @@ class BottleSyncCoordinator(
 
         return if (session.client.isConnected) {
             Log.d(TAG, "Reusing warm GATT connection for $bleName")
+            session.client.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
             session.client
         } else {
             session.client.close()
@@ -269,6 +271,8 @@ class BottleSyncCoordinator(
             client.close()
             return
         }
+        // Drop radio duty cycle while parked in the idle keep-alive pool.
+        client.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER)
         val session = WarmSession(client)
         val previous = sessionMutex.withLock {
             val prev = warmSessions.put(bleName, session)
@@ -347,6 +351,7 @@ class BottleSyncCoordinator(
                         bleName = bleName,
                         baseBottle = initialBottle,
                         client = warmClient,
+                        isBackground = isBackground,
                         keepAliveAfter = !isBackground,
                     )
                 } catch (disconnected: BleException.Disconnected) {
@@ -385,26 +390,14 @@ class BottleSyncCoordinator(
                     bleName = bleName,
                     baseBottle = initialBottle,
                     client = freshClient,
+                    isBackground = isBackground,
                     keepAliveAfter = !isBackground,
                 )
             }
 
-            // Recompute sips & sync to Health Connect.
-            setStage(bleName, BottleSyncStage.SyncingHealthConnect)
-            val allLogs = tofLogDao.getAllForBottle(bleName)
-            val algo = TofAlgorithm.forBottleSize(bleResult.bottle.bottleSizeMl)
-            val sips = algo.processLogs(allLogs)
-            val healthResult = healthConnectSyncer.syncBottleSips(
-                bottleName = bleName,
-                sips = sips,
-                isBackground = isBackground,
-            )
-
             val nowSec = Instant.now().epochSecond
-            val lastDist = allLogs.lastOrNull()?.distanceInMillimeter ?: bleResult.bottle.lastDistanceMm
             bottleDao.upsert(
                 bleResult.bottle.copy(
-                    lastDistanceMm = lastDist,
                     lastSyncedEpochSec = nowSec,
                 )
             )
@@ -414,18 +407,18 @@ class BottleSyncCoordinator(
                 BottleSyncStage.Done(
                     fetchedLogs = bleResult.fetchedTofLogs,
                     fetchedDebugLogs = bleResult.fetchedDebugLogs,
-                    healthSyncResult = healthResult,
+                    healthSyncResult = bleResult.healthSyncResult,
                     completedAtEpochSec = nowSec,
                 ),
             )
             Log.i(
                 TAG,
-                "Sync finished for $bleName: tof=${bleResult.fetchedTofLogs} debug=${bleResult.fetchedDebugLogs} health=$healthResult keepAlive=${!isBackground}"
+                "Sync finished for $bleName: tof=${bleResult.fetchedTofLogs} debug=${bleResult.fetchedDebugLogs} health=${bleResult.healthSyncResult} keepAlive=${!isBackground}"
             )
             SyncOutcome.Success(
                 fetchedLogs = bleResult.fetchedTofLogs,
                 fetchedDebugLogs = bleResult.fetchedDebugLogs,
-                healthSyncResult = healthResult,
+                healthSyncResult = bleResult.healthSyncResult,
             )
         } catch (ce: CancellationException) {
             setStage(bleName, BottleSyncStage.Idle)
@@ -452,6 +445,7 @@ class BottleSyncCoordinator(
         val bottle: BottleEntity,
         val fetchedTofLogs: Int,
         val fetchedDebugLogs: Int,
+        val healthSyncResult: HealthSyncResult,
     )
 
     @SuppressLint("MissingPermission")
@@ -459,6 +453,7 @@ class BottleSyncCoordinator(
         bleName: String,
         baseBottle: BottleEntity,
         client: BottleGattClient,
+        isBackground: Boolean,
         keepAliveAfter: Boolean,
     ): BleSyncData {
         var keepOpen = false
@@ -475,7 +470,7 @@ class BottleSyncCoordinator(
                 ?.takeIf { it > 0 }
                 ?: baseBottle.bottleSizeMl
 
-            val updatedBottle = baseBottle.copy(
+            var updatedBottle = baseBottle.copy(
                 lastMacAddress = client.deviceAddress,
                 serialHex = serial,
                 batteryPercent = battery ?: baseBottle.batteryPercent,
@@ -507,8 +502,26 @@ class BottleSyncCoordinator(
                 setStage(bleName, BottleSyncStage.DownloadingLogs(streamedTofCount))
             }
 
-            // 2) Incremental cap debug logs (State, UV Activations, Faults, Activation ADC, Charging ADC)
-            val fetchedDebug = syncDebugLogs(bleName, client)
+            // 2) Push hydration to Health Connect immediately (don't block on debug log backfill!)
+            setStage(bleName, BottleSyncStage.SyncingHealthConnect)
+            val allLogs = tofLogDao.getAllForBottle(bleName)
+            val algo = TofAlgorithm.forBottleSize(updatedBottle.bottleSizeMl)
+            val sips = algo.processLogs(allLogs)
+            val healthResult = healthConnectSyncer.syncBottleSips(
+                bottleName = bleName,
+                sips = sips,
+                isBackground = isBackground,
+            )
+            updatedBottle = updatedBottle.copy(
+                lastDistanceMm = allLogs.lastOrNull()?.distanceInMillimeter ?: updatedBottle.lastDistanceMm,
+            )
+
+            // 3) Incremental cap debug logs (foreground only so background worker exits fast)
+            val fetchedDebug = if (!isBackground) {
+                syncDebugLogs(bleName, client)
+            } else {
+                0
+            }
 
             if (keepAliveAfter && client.isConnected) {
                 keepOpen = true
@@ -519,6 +532,7 @@ class BottleSyncCoordinator(
                 bottle = updatedBottle,
                 fetchedTofLogs = fetchedTof,
                 fetchedDebugLogs = fetchedDebug,
+                healthSyncResult = healthResult,
             )
         } finally {
             if (!keepOpen) {

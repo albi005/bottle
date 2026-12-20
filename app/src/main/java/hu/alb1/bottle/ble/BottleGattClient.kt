@@ -103,7 +103,16 @@ class BottleGattClient private constructor(
     private lateinit var txChar: BluetoothGattCharacteristic
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    fun requestConnectionPriority(priority: Int): Boolean {
+        if (!isConnected) return false
+        return runCatching { gatt.requestConnectionPriority(priority) }.getOrDefault(false)
+    }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
     private suspend fun initialize() {
+        // Use high-priority connection interval (11.25-15ms vs 48.75ms default) for fast RPC bursts.
+        runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+
         // Negotiate MTU > 182 bytes so multi-entry CapBleResponse protobufs fit in a single packet.
         runCatching { requestMtu(TARGET_MTU) }
             .onFailure { Log.w(TAG, "MTU request skipped/failed: ${it.message}") }
@@ -649,9 +658,9 @@ class BottleGattClient private constructor(
         private const val TARGET_MTU = 247
         const val DEFAULT_TOF_BATCH_SIZE = 6
         const val DEFAULT_STATE_BATCH_SIZE = 4
-        const val DEFAULT_ACTIVATION_BATCH_SIZE = 6
-        const val DEFAULT_FAULT_BATCH_SIZE = 8
-        const val DEFAULT_ADC_BATCH_SIZE = 3
+        const val DEFAULT_ACTIVATION_BATCH_SIZE = 8
+        const val DEFAULT_FAULT_BATCH_SIZE = 10
+        const val DEFAULT_ADC_BATCH_SIZE = 4
         private val CONNECT_TIMEOUT = 15.seconds
         private val GATT_OP_TIMEOUT = 8.seconds
         private val RPC_TIMEOUT = 6.seconds
