@@ -33,6 +33,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
@@ -55,11 +57,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
+import hu.alb1.bottle.R
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.ble.ScannedBottle
 import hu.alb1.bottle.data.DebugLogCategory
@@ -74,10 +78,14 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-private enum class MainTab(val label: String, val glyph: String) {
-    HYDRATION("Hydration", "💧"),
-    CONTROLS("Controls", "⚙"),
-    LOGS("Logs", "≡"),
+private enum class MainTab(
+    val label: String,
+    val iconRes: Int,
+    val selectedIconRes: Int,
+) {
+    HYDRATION("Hydration", R.drawable.ms_water_drop, R.drawable.ms_water_drop_filled),
+    CONTROLS("Controls", R.drawable.ms_tune, R.drawable.ms_tune),
+    LOGS("Logs", R.drawable.ms_receipt_long, R.drawable.ms_receipt_long_filled),
 }
 
 private val DATE_TIME_FORMATTER: DateTimeFormatter =
@@ -171,20 +179,26 @@ fun BottleScreen(
                 },
                 actions = {
                     if (selectedBottle != null) {
-                        TextButton(
+                        IconButton(
                             onClick = { onSyncBottle(selectedBottle.bleName) },
                             enabled = !busy && canSyncBle,
                         ) {
-                            Text(if (selectedStage.isActiveSync()) "Syncing" else "Sync")
+                            Icon(
+                                painter = painterResource(R.drawable.ms_sync),
+                                contentDescription = "Sync now",
+                            )
                         }
                     }
-                    TextButton(
+                    IconButton(
                         onClick = {
                             showAddSheet = true
                             onStartDiscoveryScan()
                         },
                     ) {
-                        Text("+ Pair")
+                        Icon(
+                            painter = painterResource(R.drawable.ms_add),
+                            contentDescription = "Pair bottle",
+                        )
                     }
                 },
             )
@@ -193,10 +207,16 @@ fun BottleScreen(
             if (selectedBottle != null) {
                 NavigationBar {
                     MainTab.entries.forEach { tab ->
+                        val isSelected = activeTab == tab
                         NavigationBarItem(
-                            selected = activeTab == tab,
+                            selected = isSelected,
                             onClick = { activeTab = tab },
-                            icon = { Text(tab.glyph, style = MaterialTheme.typography.titleMedium) },
+                            icon = {
+                                Icon(
+                                    painter = painterResource(if (isSelected) tab.selectedIconRes else tab.iconRes),
+                                    contentDescription = tab.label,
+                                )
+                            },
                             label = { Text(tab.label) },
                         )
                     }
@@ -428,6 +448,7 @@ private data class TopBarBleStatus(
     val label: String,
     val tone: BlePillTone,
     val isInProgress: Boolean,
+    val iconRes: Int,
 )
 
 private fun resolveTopBarBleStatus(
@@ -441,21 +462,21 @@ private fun resolveTopBarBleStatus(
     isBgScanRegistered: Boolean,
     hasPairedBottle: Boolean,
 ): TopBarBleStatus = when {
-    !hasBlePermissions -> TopBarBleStatus("No BLE Perm", BlePillTone.ERROR, false)
-    !isBluetoothEnabled -> TopBarBleStatus("BT Off", BlePillTone.ERROR, false)
-    isDiscoveryScanning -> TopBarBleStatus("Scanning…", BlePillTone.ACTIVE, true)
-    bleActivity != null -> TopBarBleStatus(bleActivity, BlePillTone.ACTIVE, true)
-    controlStatus != null -> TopBarBleStatus(controlStatus.removeSuffix("…") + "…", BlePillTone.ACTIVE, true)
-    stage is BottleSyncStage.Scanning -> TopBarBleStatus("Scanning…", BlePillTone.ACTIVE, true)
-    stage is BottleSyncStage.Connecting -> TopBarBleStatus("Connecting…", BlePillTone.ACTIVE, true)
-    stage is BottleSyncStage.ReadingInfo -> TopBarBleStatus("Reading…", BlePillTone.ACTIVE, true)
-    stage is BottleSyncStage.DownloadingLogs -> TopBarBleStatus("ToF (${stage.fetchedCount})", BlePillTone.ACTIVE, true)
-    stage is BottleSyncStage.DownloadingDebugLogs -> TopBarBleStatus("Debug (${stage.fetchedCount})", BlePillTone.ACTIVE, true)
-    stage is BottleSyncStage.SyncingHealthConnect -> TopBarBleStatus("Syncing HC…", BlePillTone.ACTIVE, true)
-    isWarmConnected -> TopBarBleStatus("Connected", BlePillTone.CONNECTED, false)
-    stage is BottleSyncStage.Failed -> TopBarBleStatus("BLE Error", BlePillTone.ERROR, false)
-    hasPairedBottle && isBgScanRegistered -> TopBarBleStatus("BG Armed", BlePillTone.IDLE, false)
-    else -> TopBarBleStatus("Idle", BlePillTone.IDLE, false)
+    !hasBlePermissions -> TopBarBleStatus("No BLE Perm", BlePillTone.ERROR, false, R.drawable.ms_bluetooth_disabled)
+    !isBluetoothEnabled -> TopBarBleStatus("BT Off", BlePillTone.ERROR, false, R.drawable.ms_bluetooth_disabled)
+    isDiscoveryScanning -> TopBarBleStatus("Scanning…", BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_searching)
+    bleActivity != null -> TopBarBleStatus(bleActivity, BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_connected)
+    controlStatus != null -> TopBarBleStatus(controlStatus.removeSuffix("…") + "…", BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_connected)
+    stage is BottleSyncStage.Scanning -> TopBarBleStatus("Scanning…", BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_searching)
+    stage is BottleSyncStage.Connecting -> TopBarBleStatus("Connecting…", BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_searching)
+    stage is BottleSyncStage.ReadingInfo -> TopBarBleStatus("Reading…", BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_connected)
+    stage is BottleSyncStage.DownloadingLogs -> TopBarBleStatus("ToF (${stage.fetchedCount})", BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_connected)
+    stage is BottleSyncStage.DownloadingDebugLogs -> TopBarBleStatus("Debug (${stage.fetchedCount})", BlePillTone.ACTIVE, true, R.drawable.ms_bluetooth_connected)
+    stage is BottleSyncStage.SyncingHealthConnect -> TopBarBleStatus("Syncing HC…", BlePillTone.ACTIVE, true, R.drawable.ms_favorite)
+    isWarmConnected -> TopBarBleStatus("Connected", BlePillTone.CONNECTED, false, R.drawable.ms_bluetooth_connected)
+    stage is BottleSyncStage.Failed -> TopBarBleStatus("BLE Error", BlePillTone.ERROR, false, R.drawable.ms_warning)
+    hasPairedBottle && isBgScanRegistered -> TopBarBleStatus("BG Armed", BlePillTone.IDLE, false, R.drawable.ms_bluetooth_searching)
+    else -> TopBarBleStatus("Idle", BlePillTone.IDLE, false, R.drawable.ms_bluetooth)
 }
 
 @Composable
@@ -483,30 +504,25 @@ private fun TopBarBleStatusPill(
         shape = RoundedCornerShape(999.dp),
         color = containerColor,
         contentColor = contentColor,
-        modifier = Modifier.widthIn(max = 156.dp),
+        modifier = Modifier.widthIn(max = 176.dp),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             if (status.isInProgress) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(11.dp),
+                    modifier = Modifier.size(12.dp),
                     strokeWidth = 1.8.dp,
                     color = contentColor,
                 )
             } else {
-                val dotColor = when (status.tone) {
-                    BlePillTone.CONNECTED -> MaterialTheme.colorScheme.tertiary
-                    BlePillTone.ERROR -> MaterialTheme.colorScheme.error
-                    else -> contentColor.copy(alpha = 0.65f)
-                }
-                Box(Modifier.size(7.dp)) {
-                    Canvas(Modifier.fillMaxSize()) {
-                        drawCircle(color = dotColor)
-                    }
-                }
+                Icon(
+                    painter = painterResource(status.iconRes),
+                    contentDescription = null,
+                    modifier = Modifier.size(14.dp),
+                )
             }
             AnimatedContent(
                 targetState = status.label,

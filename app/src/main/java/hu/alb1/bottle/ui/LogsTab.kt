@@ -18,6 +18,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -35,12 +36,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
+import hu.alb1.bottle.R
 import hu.alb1.bottle.ble.CapSensorSnapshot
 import hu.alb1.bottle.data.DebugLogCategory
 import hu.alb1.bottle.data.DebugLogEntry
@@ -132,7 +135,18 @@ private fun LiveSensorsCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Live Cap Sensors", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ms_sensors),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text("Live Cap Sensors", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                }
                 FilledTonalButton(
                     onClick = onReadSensors,
                     enabled = enabled,
@@ -282,7 +296,10 @@ private fun TofLogPagedList(
                     .align(Alignment.BottomEnd)
                     .padding(8.dp),
             ) {
-                Text("▲")
+                Icon(
+                    painter = painterResource(R.drawable.ms_keyboard_arrow_up),
+                    contentDescription = "Scroll to top",
+                )
             }
         }
     }

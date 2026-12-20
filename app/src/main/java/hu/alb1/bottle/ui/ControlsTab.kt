@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
@@ -20,6 +21,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
@@ -35,9 +37,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import hu.alb1.bottle.R
 import hu.alb1.bottle.ble.CapSettingsSnapshot
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.data.BottleEntity
@@ -160,7 +164,7 @@ private fun PowerAndClockCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Cap Mode & Clock", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                SectionTitle(R.drawable.ms_eco, "Cap Mode & Clock")
                 TextButton(onClick = onRefresh, enabled = enabled) {
                     Text("Refresh")
                 }
@@ -209,6 +213,8 @@ private fun PowerAndClockCard(
                     )
                 }
                 FilledTonalButton(onClick = onSyncClock, enabled = enabled) {
+                    Icon(painter = painterResource(R.drawable.ms_schedule), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text("Sync Clock")
                 }
             }
@@ -244,7 +250,7 @@ private fun HydrationReminderCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("Hydration Reminder Ring", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            SectionTitle(R.drawable.ms_notifications_active, "Hydration Reminder Ring")
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
@@ -346,7 +352,7 @@ private fun DoNotDisturbCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("Do Not Disturb", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            SectionTitle(R.drawable.ms_bedtime, "Do Not Disturb")
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
@@ -416,7 +422,7 @@ private fun BackgroundAndHealthCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("App, Background & Health Connect", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            SectionTitle(R.drawable.ms_favorite, "App, Background & Health Connect")
 
             Text("Daily Hydration Goal", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -525,9 +531,32 @@ private fun HardwareInfoCard(
             }
             Spacer(Modifier.size(4.dp))
             TextButton(onClick = onUnpair) {
+                Icon(
+                    painter = painterResource(R.drawable.ms_delete),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
                 Text("Unpair Bottle", color = MaterialTheme.colorScheme.error)
             }
         }
+    }
+}
+
+@Composable
+private fun SectionTitle(iconRes: Int, title: String) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
     }
 }
 

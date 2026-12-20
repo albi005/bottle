@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +26,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -45,9 +47,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import hu.alb1.bottle.R
 import hu.alb1.bottle.ble.CapSettingsSnapshot
 import hu.alb1.bottle.data.BottleEntity
 import hu.alb1.bottle.health.HealthSyncResult
@@ -252,7 +256,17 @@ private fun HydrationHeroCard(
                 }
 
                 bottle.batteryPercent?.let { pct ->
-                    AssistChip(onClick = {}, label = { Text("$pct%") })
+                    AssistChip(
+                        onClick = {},
+                        leadingIcon = {
+                            Icon(
+                                painter = painterResource(batteryIconFor(pct)),
+                                contentDescription = "Battery",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text("$pct%") },
+                    )
                 }
             }
 
@@ -295,6 +309,12 @@ private fun HydrationHeroCard(
                         enabled = canSyncBle && !busy,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                     ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ms_straighten),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
                         Text("Measure Now", style = MaterialTheme.typography.labelMedium)
                     }
                 }
@@ -311,10 +331,22 @@ private fun HydrationHeroCard(
                     onClick = onSyncNow,
                     enabled = canSyncBle && !busy,
                 ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ms_sync),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
                     Text(if (stage.isActiveSync()) "Syncing…" else "Sync Now")
                 }
                 if (isConnected && !busy) {
                     TextButton(onClick = onDisconnect) {
+                        Icon(
+                            painter = painterResource(R.drawable.ms_link_off),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
                         Text("Disconnect")
                     }
                 }
@@ -419,7 +451,9 @@ private fun QuickUvCard(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 ) {
-                    Text("Normal (60s)", style = MaterialTheme.typography.labelMedium)
+                    Icon(painter = painterResource(R.drawable.ms_flare), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Normal", style = MaterialTheme.typography.labelMedium)
                 }
                 FilledTonalButton(
                     onClick = { onTriggerUv(CapEnumUvActivationMode.UV_ACTIVATION_ADVENTURE) },
@@ -427,13 +461,17 @@ private fun QuickUvCard(
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                 ) {
+                    Icon(painter = painterResource(R.drawable.ms_bolt), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("Adventure", style = MaterialTheme.typography.labelMedium)
                 }
                 OutlinedButton(
                     onClick = { onTriggerUv(CapEnumUvActivationMode.UV_ACTIVATION_STOP) },
                     enabled = enabled,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
+                    Icon(painter = painterResource(R.drawable.ms_stop_circle), contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
                     Text("Stop", style = MaterialTheme.typography.labelMedium)
                 }
             }
@@ -579,6 +617,13 @@ private fun SyncProgressLine(text: String) {
         Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
     }
+}
+
+private fun batteryIconFor(percent: Int): Int = when {
+    percent >= 90 -> R.drawable.ms_battery_full
+    percent >= 60 -> R.drawable.ms_battery_5_bar
+    percent >= 30 -> R.drawable.ms_battery_3_bar
+    else -> R.drawable.ms_battery_1_bar
 }
 
 internal fun formatUiState(state: CapEnumUiState): String = when (state) {
