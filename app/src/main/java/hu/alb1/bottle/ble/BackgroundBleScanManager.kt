@@ -19,13 +19,22 @@ import hu.alb1.bottle.sync.BlePresenceReceiver
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Manages hardware-offloaded background BLE scanning via `BluetoothLeScanner.startScan(..., PendingIntent)`.
  *
- * Unlike MAC-based CompanionDeviceManager presence, this matches paired bottles by
- * `(ServiceUuid 0x180A, ManufacturerData 0x0059:"CAP", DeviceName "LARQ_<base62>")` directly
- * inside the Bluetooth controller, surviving RPA MAC rotations with no foreground service.
+ * Key LARQ hardware details verified against Pixel 6 + LARQ PureVis 2:
+ * - The cap splits its 36-byte advertisement across legacy `ADV_IND` (29B: Flags + Appearance +
+ *   ServiceUuid `0x180A` + Complete Local Name `LARQ_<base62>`) and `SCAN_RSP` (7B: Nordic
+ *   ManufacturerData `0x0059:"CAP"`).
+ * - Filtering on `ServiceUuid(0x180A)` + exact `DeviceName` (without `ManufacturerData`) matches
+ *   purely on `ADV_IND` under `SCAN_TYPE_PASSIVE` (zero active `SCAN_REQ` transmissions) and
+ *   survives every RPA MAC rotation.
+ * - Uses `CALLBACK_TYPE_ALL_MATCHES` with hardware batching (`setReportDelay`) when supported so
+ *   the Bluetooth controller buffers matches in SRAM and only wakes the AP periodically instead
+ *   of every few seconds.
  */
 class BackgroundBleScanManager(
     private val appContext: Context,
@@ -33,6 +42,9 @@ class BackgroundBleScanManager(
     private val bottleDao: BottleDao,
     private val appPreferences: AppPreferences,
 ) {
+    private val registrationMutex = Mutex()
+    private var registeredBottleNames: Set<String>? = null
+
     private val _isRegistered = MutableStateFlow(false)
     val isRegistered: StateFlow<Boolean> = _isRegistered.asStateFlow()
 
@@ -49,11 +61,11 @@ class BackgroundBleScanManager(
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun syncRegistration() {
+    suspend fun syncRegistration(force: Boolean = false) = registrationMutex.withLock {
         val enabled = appPreferences.state.value.instantBackgroundScanEnabled
         if (!enabled) {
-            stop()
-            return
+            stopLocked()
+            return@withLock
         }
 
         val hasPerm = ContextCompat.checkSelfPermission(
@@ -62,43 +74,52 @@ class BackgroundBleScanManager(
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasPerm) {
             _isRegistered.value = false
-            return
+            registeredBottleNames = null
+            return@withLock
         }
 
         val adapter = bluetoothManager?.adapter
         val scanner = if (adapter != null && adapter.isEnabled) adapter.bluetoothLeScanner else null
         if (scanner == null) {
             _isRegistered.value = false
-            return
+            registeredBottleNames = null
+            return@withLock
         }
 
         val bottles = bottleDao.getAll()
         if (bottles.isEmpty()) {
-            stop()
-            return
+            stopLocked()
+            return@withLock
+        }
+
+        val targetNames = bottles.map { it.bleName }.toSet()
+        if (!force && _isRegistered.value && registeredBottleNames == targetNames) {
+            return@withLock
         }
 
         val filters = bottles.map { bottle ->
             ScanFilter.Builder()
-                .setManufacturerData(
-                    BleIdentifiers.NORDIC_MANUFACTURER_ID,
-                    BleIdentifiers.LARQ_MANUFACTURER_DATA,
-                )
                 .setServiceUuid(ParcelUuid(BleIdentifiers.DEVICE_INFORMATION_SERVICE))
                 .setDeviceName(bottle.bleName)
                 .build()
         }
 
+        val reportDelayMs = if (adapter?.isOffloadedScanBatchingSupported == true) {
+            BATCH_REPORT_DELAY_MS
+        } else {
+            0L
+        }
+
         val settingsBuilder = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
             .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setReportDelay(reportDelayMs)
         if (Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
             settingsBuilder.setScanType(ScanSettings.SCAN_TYPE_PASSIVE)
         }
         val settings = settingsBuilder.build()
 
         val pendingIntent = buildPendingIntent()
-        // Stop any previous registration cleanly before updating the filter list.
         runCatching { scanner.stopScan(pendingIntent) }
 
         val rc = runCatching {
@@ -110,15 +131,25 @@ class BackgroundBleScanManager(
 
         if (rc == 0) {
             _isRegistered.value = true
-            Log.i(TAG, "Registered hardware-offloaded background BLE scan for ${bottles.map { it.bleName }}")
+            registeredBottleNames = targetNames
+            Log.i(
+                TAG,
+                "Registered hardware-offloaded passive BLE scan for $targetNames (batchDelayMs=$reportDelayMs)"
+            )
         } else {
             _isRegistered.value = false
+            registeredBottleNames = null
             Log.w(TAG, "PendingIntent startScan returned error code=$rc")
         }
     }
 
     @SuppressLint("MissingPermission")
-    fun stop() {
+    suspend fun stop() = registrationMutex.withLock {
+        stopLocked()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopLocked() {
         val hasPerm = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.BLUETOOTH_SCAN,
@@ -130,11 +161,13 @@ class BackgroundBleScanManager(
             }
         }
         _isRegistered.value = false
+        registeredBottleNames = null
         Log.d(TAG, "Stopped PendingIntent background BLE scan")
     }
 
     companion object {
         private const val TAG = "BackgroundBleScanMgr"
         private const val REQUEST_CODE = 4201
+        private const val BATCH_REPORT_DELAY_MS = 5 * 60_000L // 5 min hardware SRAM batching
     }
 }

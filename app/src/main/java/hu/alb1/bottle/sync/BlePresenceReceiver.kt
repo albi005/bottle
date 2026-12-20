@@ -5,6 +5,7 @@ import android.bluetooth.le.ScanResult
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import android.util.Log
 import hu.alb1.bottle.BottleApplication
 import hu.alb1.bottle.ble.LarqDeviceIdentity
@@ -34,40 +35,63 @@ class BlePresenceReceiver : BroadcastReceiver() {
             ScanResult::class.java,
         ) ?: return
 
+        Log.d(TAG, "PendingIntent BLE broadcast received with ${results.size} scan result(s)")
+
         val app = context.applicationContext as? BottleApplication ?: return
         val container = app.container
 
         val nowSec = Instant.now().epochSecond
-        val candidates = results.mapNotNull { sr ->
-            val dev = sr.device ?: return@mapNotNull null
-            val name = sr.scanRecord?.deviceName ?: runCatching {
-                @Suppress("MissingPermission")
-                dev.name
-            }.getOrNull()
-            if (!LarqDeviceIdentity.isLarqName(name)) return@mapNotNull null
-            name!! to dev
-        }.distinctBy { it.first }
+        val nowElapsedNanos = SystemClock.elapsedRealtimeNanos()
+        // Keep the newest ScanResult per bottle so batched results always use the latest RPA MAC.
+        val freshestByName = results
+            .mapNotNull { sr ->
+                val dev = sr.device ?: return@mapNotNull null
+                val name = sr.scanRecord?.deviceName ?: runCatching {
+                    @Suppress("MissingPermission")
+                    dev.name
+                }.getOrNull()
+                if (!LarqDeviceIdentity.isLarqName(name)) return@mapNotNull null
+                name!! to sr
+            }
+            .groupBy({ it.first }, { it.second })
+            .mapValues { (_, list) -> list.maxBy { it.timestampNanos } }
 
-        if (candidates.isEmpty()) return
+        if (freshestByName.isEmpty()) return
 
-        val eligible = candidates.filter { (bleName, _) ->
+        val eligible = freshestByName.filter { (bleName, _) ->
             val lastAttempt = container.appPreferences.getLastBgSyncAttemptEpochSec(bleName)
             nowSec - lastAttempt >= COOLDOWN_SECONDS
         }
-        if (eligible.isEmpty()) return
+        if (eligible.isEmpty()) {
+            Log.d(TAG, "Skipping background wake (within ${COOLDOWN_SECONDS}s cooldown)")
+            return
+        }
 
         val pendingResult = goAsync()
         container.appScope.launch {
             try {
-                withTimeoutOrNull(25.seconds) {
-                    for ((bleName, device) in eligible) {
-                        if (container.database.bottleDao().getByName(bleName) == null) continue
+                // Stay safely within Android's ~10s BroadcastReceiver execution budget.
+                withTimeoutOrNull(8.5.seconds) {
+                    for ((bleName, freshestResult) in eligible) {
+                        val bottle = container.database.bottleDao().getByName(bleName) ?: continue
+                        val lastSynced = bottle.lastSyncedEpochSec ?: 0L
+                        if (nowSec - lastSynced < COOLDOWN_SECONDS) {
+                            Log.d(TAG, "Skipping background wake for $bleName (synced ${nowSec - lastSynced}s ago)")
+                            continue
+                        }
+                        val ageMs = ((nowElapsedNanos - freshestResult.timestampNanos) / 1_000_000L).coerceAtLeast(0L)
+                        val directDevice = if (ageMs <= FRESH_RESULT_MAX_AGE_MS) freshestResult.device else null
+
                         container.appPreferences.recordBgSyncAttempt(bleName, nowSec)
-                        Log.i(TAG, "Hardware BLE wake for $bleName (${device.address}); starting background sync")
+                        Log.i(
+                            TAG,
+                            "Hardware BLE wake for $bleName (${freshestResult.device.address}, age=${ageMs}ms); starting background sync"
+                        )
                         container.syncCoordinator.syncBottle(
                             bleName = bleName,
-                            knownDevice = device,
+                            knownDevice = directDevice,
                             isBackground = true,
+                            scanTimeout = 4.seconds,
                         )
                     }
                 }
@@ -80,6 +104,8 @@ class BlePresenceReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "BlePresenceReceiver"
         const val ACTION_BOTTLE_FOUND = "hu.alb1.bottle.action.BLE_BOTTLE_FOUND"
-        const val COOLDOWN_SECONDS = 5 * 60L // 5 minutes between passive background wakes
+        // 4 min cooldown (< 5 min hardware batch delay) avoids skipping cycles due to alarm jitter.
+        const val COOLDOWN_SECONDS = 4 * 60L
+        private const val FRESH_RESULT_MAX_AGE_MS = 60_000L
     }
 }

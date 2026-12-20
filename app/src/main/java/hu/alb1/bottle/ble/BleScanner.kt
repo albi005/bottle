@@ -65,7 +65,7 @@ class BleScanner(
             return@callbackFlow
         }
 
-        val filters = listOf(buildHardwareScanFilter())
+        val filters = listOf(buildHardwareScanFilter(profile, targetBleName))
         val settings = buildScanSettings(profile)
 
         val callback = object : ScanCallback() {
@@ -157,14 +157,25 @@ class BleScanner(
     companion object {
         private const val TAG = "BleScanner"
 
-        fun buildHardwareScanFilter(): ScanFilter =
-            ScanFilter.Builder()
-                .setManufacturerData(
+        fun buildHardwareScanFilter(
+            profile: ScanProfile = ScanProfile.LOW_LATENCY,
+            targetBleName: String? = null,
+        ): ScanFilter {
+            val builder = ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid(BleIdentifiers.DEVICE_INFORMATION_SERVICE))
+            // Nordic ManufacturerData ("CAP") is placed in SCAN_RSP on LARQ caps, so passive
+            // scans never see it. Omit ManufacturerData for PASSIVE scans (and use DeviceName
+            // when targeting a known bottle).
+            if (profile != ScanProfile.PASSIVE) {
+                builder.setManufacturerData(
                     BleIdentifiers.NORDIC_MANUFACTURER_ID,
                     BleIdentifiers.LARQ_MANUFACTURER_DATA,
                 )
-                .setServiceUuid(ParcelUuid(BleIdentifiers.DEVICE_INFORMATION_SERVICE))
-                .build()
+            } else if (targetBleName != null) {
+                builder.setDeviceName(targetBleName)
+            }
+            return builder.build()
+        }
 
         fun buildCompanionAssociationRequest(): AssociationRequest {
             val leFilter = BluetoothLeDeviceFilter.Builder()

@@ -34,7 +34,7 @@ class BootAndBluetoothReceiver : BroadcastReceiver() {
         app.container.appScope.launch {
             try {
                 Log.i(TAG, "Re-registering background BLE scan on ${intent.action}")
-                app.container.backgroundBleScanManager.syncRegistration()
+                app.container.backgroundBleScanManager.syncRegistration(force = true)
             } finally {
                 pendingResult.finish()
             }
