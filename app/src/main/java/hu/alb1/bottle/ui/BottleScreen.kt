@@ -64,6 +64,8 @@ import androidx.paging.compose.itemKey
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.ble.ScannedBottle
 import hu.alb1.bottle.data.BottleEntity
+import hu.alb1.bottle.data.DebugLogCategory
+import hu.alb1.bottle.data.DebugLogEntry
 import hu.alb1.bottle.data.TofLogEntry
 import hu.alb1.bottle.domain.Sip
 import hu.alb1.bottle.domain.TofAlgorithm
@@ -78,7 +80,8 @@ import kotlin.math.roundToInt
 
 private enum class DetailTab(val label: String) {
     SIPS("Sips"),
-    TOF_LOGS("ToF Logs"),
+    TOF_LOGS("ToF"),
+    DEBUG_LOGS("Debug"),
 }
 
 private val DATE_TIME_FORMATTER: DateTimeFormatter =
@@ -92,6 +95,7 @@ private val TIME_ONLY_FORMATTER: DateTimeFormatter =
 fun BottleScreen(
     uiState: MainUiState,
     pagedLogs: LazyPagingItems<TofLogEntry>,
+    pagedDebugLogs: LazyPagingItems<DebugLogEntry>,
     onRequestBlePermissions: () -> Unit,
     onRequestHealthPermissions: () -> Unit,
     onLaunchCompanionPicker: () -> Unit,
@@ -99,7 +103,9 @@ fun BottleScreen(
     onStopDiscoveryScan: () -> Unit,
     onPairScannedBottle: (ScannedBottle) -> Unit,
     onSelectBottle: (String) -> Unit,
+    onSelectDebugCategory: (DebugLogCategory?) -> Unit,
     onSyncBottle: (String) -> Unit,
+    onDisconnectBottle: (String) -> Unit,
     onSyncHealthConnectOnly: (String) -> Unit,
     onUnpairBottle: (String) -> Unit,
 ) {
@@ -109,6 +115,7 @@ fun BottleScreen(
 
     val selectedBottle = uiState.selectedBottle
     val selectedStage = selectedBottle?.let { uiState.syncStages[it.bleName] } ?: BottleSyncStage.Idle
+    val isWarmConnected = selectedBottle != null && selectedBottle.bleName in uiState.connectedBottles
 
     Scaffold(
         topBar = {
@@ -176,9 +183,11 @@ fun BottleScreen(
                     bottle = selectedBottle,
                     stats = uiState.stats,
                     stage = selectedStage,
+                    isConnected = isWarmConnected,
                     canSyncBle = uiState.hasBlePermissions && uiState.isBluetoothEnabled,
                     hasHealthPerms = uiState.healthPermissions.hasCorePermissions,
                     onSyncNow = { onSyncBottle(selectedBottle.bleName) },
+                    onDisconnect = { onDisconnectBottle(selectedBottle.bleName) },
                     onPushHealth = { onSyncHealthConnectOnly(selectedBottle.bleName) },
                     onUnpair = { bottleToUnpair = selectedBottle.bleName },
                 )
@@ -196,6 +205,7 @@ fun BottleScreen(
                                 val count = when (tab) {
                                     DetailTab.SIPS -> uiState.stats.recentSips.size
                                     DetailTab.TOF_LOGS -> uiState.stats.totalLogCount
+                                    DetailTab.DEBUG_LOGS -> uiState.stats.totalDebugLogCount
                                 }
                                 Text("${tab.label} ($count)")
                             },
@@ -212,6 +222,13 @@ fun BottleScreen(
                     DetailTab.TOF_LOGS -> TofLogPagedList(
                         bottleSizeMl = selectedBottle.bottleSizeMl,
                         lazyPagingItems = pagedLogs,
+                        modifier = Modifier.weight(1f),
+                    )
+
+                    DetailTab.DEBUG_LOGS -> DebugLogPagedList(
+                        selectedCategory = uiState.selectedDebugCategory,
+                        onSelectCategory = onSelectDebugCategory,
+                        lazyPagingItems = pagedDebugLogs,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -392,9 +409,11 @@ private fun BottleDashboardCard(
     bottle: BottleEntity,
     stats: BottleDashboardStats,
     stage: BottleSyncStage,
+    isConnected: Boolean,
     canSyncBle: Boolean,
     hasHealthPerms: Boolean,
     onSyncNow: () -> Unit,
+    onDisconnect: () -> Unit,
     onPushHealth: () -> Unit,
     onUnpair: () -> Unit,
 ) {
@@ -409,7 +428,20 @@ private fun BottleDashboardCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(bottle.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(bottle.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        if (isConnected) {
+                            Text(
+                                "● Live",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
                     val subtitle = buildList {
                         bottle.serialHex?.let { add("SN $it") }
                         add("${bottle.bottleSizeMl} ml")
@@ -485,6 +517,11 @@ private fun BottleDashboardCard(
                         Text("Push HC")
                     }
                 }
+                if (isConnected && !stage.isActiveSync()) {
+                    TextButton(onClick = onDisconnect) {
+                        Text("Disconnect")
+                    }
+                }
                 Spacer(Modifier.weight(1f))
                 TextButton(onClick = onUnpair) {
                     Text("Unpair", color = MaterialTheme.colorScheme.error)
@@ -502,6 +539,7 @@ private fun SyncStageStatusRow(stage: BottleSyncStage) {
         BottleSyncStage.Connecting -> SyncProgressLine("Connecting over BLE…")
         BottleSyncStage.ReadingInfo -> SyncProgressLine("Reading battery & bottle settings…")
         is BottleSyncStage.DownloadingLogs -> SyncProgressLine("Downloading ToF logs (${stage.fetchedCount})…")
+        is BottleSyncStage.DownloadingDebugLogs -> SyncProgressLine("Downloading debug logs (${stage.fetchedCount})…")
         BottleSyncStage.SyncingHealthConnect -> SyncProgressLine("Syncing sips to Health Connect…")
         is BottleSyncStage.Done -> {
             val hcSummary = when (val r = stage.healthSyncResult) {
@@ -511,7 +549,7 @@ private fun SyncStageStatusRow(stage: BottleSyncStage) {
                 is HealthSyncResult.Failed -> "HC error: ${r.message}"
             }
             Text(
-                "Synced ${stage.fetchedLogs} new logs • $hcSummary",
+                "Synced ${stage.fetchedLogs} ToF, ${stage.fetchedDebugLogs} debug • $hcSummary",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -699,6 +737,97 @@ private fun TofLogPagedList(
 }
 
 @Composable
+private fun DebugLogPagedList(
+    selectedCategory: DebugLogCategory?,
+    onSelectCategory: (DebugLogCategory?) -> Unit,
+    lazyPagingItems: LazyPagingItems<DebugLogEntry>,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            item {
+                FilterChip(
+                    selected = selectedCategory == null,
+                    onClick = { onSelectCategory(null) },
+                    label = { Text("All") },
+                )
+            }
+            items(DebugLogCategory.entries) { category ->
+                FilterChip(
+                    selected = selectedCategory == category,
+                    onClick = { onSelectCategory(category) },
+                    label = { Text(category.label) },
+                )
+            }
+        }
+
+        if (lazyPagingItems.itemCount == 0 && lazyPagingItems.loadState.refresh !is LoadState.Loading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text(
+                    "No debug logs stored for this filter.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(
+                    count = lazyPagingItems.itemCount,
+                    key = lazyPagingItems.itemKey { it.id },
+                ) { index ->
+                    val entry = lazyPagingItems[index] ?: return@items
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                formatFullTime(entry.timestamp),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                entry.category.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (entry.category == DebugLogCategory.FAULT) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                        Text(
+                            entry.summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        if (entry.details.isNotEmpty()) {
+                            Text(
+                                entry.details,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DiscoveryBottomSheetContent(
     discovery: DiscoveryUiState,
     pairedNames: Set<String>,
@@ -831,6 +960,7 @@ private fun BottleSyncStage.isActiveSync(): Boolean = when (this) {
     BottleSyncStage.Connecting,
     BottleSyncStage.ReadingInfo,
     is BottleSyncStage.DownloadingLogs,
+    is BottleSyncStage.DownloadingDebugLogs,
     BottleSyncStage.SyncingHealthConnect,
     -> true
 

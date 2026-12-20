@@ -21,7 +21,7 @@ class AppContainer(application: Application) {
         AppDatabase::class.java,
         "bottle.db",
     )
-        .addMigrations(AppDatabase.MIGRATION_1_2)
+        .addMigrations(AppDatabase.MIGRATION_1_2, AppDatabase.MIGRATION_2_3)
         .build()
 
     val bleScanner: BleScanner = BleScanner(
@@ -36,6 +36,7 @@ class AppContainer(application: Application) {
         bleScanner = bleScanner,
         bottleDao = database.bottleDao(),
         tofLogDao = database.tofLogDao(),
+        debugLogDao = database.debugLogDao(),
         healthConnectSyncer = healthConnectSyncer,
     )
 }

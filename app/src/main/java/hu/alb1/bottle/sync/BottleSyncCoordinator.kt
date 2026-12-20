@@ -18,26 +18,37 @@ import hu.alb1.bottle.ble.ScanProfile
 import hu.alb1.bottle.ble.ScannedBottle
 import hu.alb1.bottle.data.BottleDao
 import hu.alb1.bottle.data.BottleEntity
+import hu.alb1.bottle.data.DebugLogCategory
+import hu.alb1.bottle.data.DebugLogDao
+import hu.alb1.bottle.data.DebugLogEntry
 import hu.alb1.bottle.data.TofLogDao
 import hu.alb1.bottle.data.TofLogEntry
 import hu.alb1.bottle.domain.TofAlgorithm
 import hu.alb1.bottle.health.HealthConnectSyncer
 import hu.alb1.bottle.health.HealthSyncResult
+import hu.alb1.bottle.proto.CapActivationLog
+import hu.alb1.bottle.proto.CapAdcLog
+import hu.alb1.bottle.proto.CapFaultLog
+import hu.alb1.bottle.proto.CapStateLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.util.Locale
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -47,9 +58,11 @@ sealed interface BottleSyncStage {
     data object Connecting : BottleSyncStage
     data object ReadingInfo : BottleSyncStage
     data class DownloadingLogs(val fetchedCount: Int) : BottleSyncStage
+    data class DownloadingDebugLogs(val fetchedCount: Int) : BottleSyncStage
     data object SyncingHealthConnect : BottleSyncStage
     data class Done(
         val fetchedLogs: Int,
+        val fetchedDebugLogs: Int,
         val healthSyncResult: HealthSyncResult,
         val completedAtEpochSec: Long,
     ) : BottleSyncStage
@@ -60,6 +73,7 @@ sealed interface BottleSyncStage {
 sealed interface SyncOutcome {
     data class Success(
         val fetchedLogs: Int,
+        val fetchedDebugLogs: Int,
         val healthSyncResult: HealthSyncResult,
     ) : SyncOutcome
 
@@ -70,11 +84,12 @@ sealed interface SyncOutcome {
 }
 
 /**
- * Single-flight, fully async orchestrator for BLE discovery, GATT sync, Room persistence,
- * and Health Connect synchronization.
+ * Single-flight, fully async orchestrator for BLE discovery, warm GATT session reuse,
+ * ToF + debug log ingestion, Room persistence, and Health Connect synchronization.
  *
- * Guarantees at most one active GATT sync per bottle at any time across UI, WorkManager,
- * and CompanionDeviceService triggers.
+ * Foreground syncs keep the GATT link open for [FOREGROUND_KEEP_ALIVE] after completion so
+ * switching away and returning avoids re-scanning and reconnecting. Background syncs always
+ * close GATT immediately after finishing.
  */
 class BottleSyncCoordinator(
     private val appContext: Context,
@@ -82,13 +97,26 @@ class BottleSyncCoordinator(
     private val bleScanner: BleScanner,
     private val bottleDao: BottleDao,
     private val tofLogDao: TofLogDao,
+    private val debugLogDao: DebugLogDao,
     private val healthConnectSyncer: HealthConnectSyncer,
 ) {
     private val inFlightMutex = Mutex()
     private val inFlightSyncs = mutableMapOf<String, Deferred<SyncOutcome>>()
 
+    private val sessionMutex = Mutex()
+    private val warmSessions = mutableMapOf<String, WarmSession>()
+
     private val _syncStages = MutableStateFlow<Map<String, BottleSyncStage>>(emptyMap())
     val syncStages: StateFlow<Map<String, BottleSyncStage>> = _syncStages.asStateFlow()
+
+    private val _connectedBottles = MutableStateFlow<Set<String>>(emptySet())
+    val connectedBottles: StateFlow<Set<String>> = _connectedBottles.asStateFlow()
+
+    private class WarmSession(
+        val client: BottleGattClient,
+        var idleCloseJob: Job? = null,
+        var disconnectWatchJob: Job? = null,
+    )
 
     fun hasBlePermissions(): Boolean {
         val scan = ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_SCAN)
@@ -120,13 +148,30 @@ class BottleSyncCoordinator(
         return entity
     }
 
+    @SuppressLint("MissingPermission")
+    suspend fun disconnectBottle(bleName: String) {
+        val session = sessionMutex.withLock {
+            warmSessions.remove(bleName).also {
+                _connectedBottles.value = warmSessions.keys.toSet()
+            }
+        }
+        if (session != null) {
+            session.idleCloseJob?.cancel()
+            session.disconnectWatchJob?.cancel()
+            session.client.close()
+            Log.d(TAG, "Disconnected warm session for $bleName")
+        }
+    }
+
     suspend fun unpairBottle(bleName: String) {
+        disconnectBottle(bleName)
         val existing = bottleDao.getByName(bleName)
         existing?.companionAssociationId?.let { assocId ->
             stopAndDisassociateCompanion(assocId)
         }
         bottleDao.deleteByName(bleName)
         tofLogDao.deleteForBottle(bleName)
+        debugLogDao.deleteForBottle(bleName)
         _syncStages.update { it - bleName }
     }
 
@@ -189,12 +234,84 @@ class BottleSyncCoordinator(
                 bleName,
                 BottleSyncStage.Done(
                     fetchedLogs = 0,
+                    fetchedDebugLogs = 0,
                     healthSyncResult = result,
                     completedAtEpochSec = Instant.now().epochSecond,
                 ),
             )
             result
         }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun takeWarmClient(bleName: String): BottleGattClient? {
+        val session = sessionMutex.withLock {
+            warmSessions.remove(bleName)
+        } ?: return null
+
+        session.idleCloseJob?.cancel()
+        session.disconnectWatchJob?.cancel()
+
+        return if (session.client.isConnected) {
+            Log.d(TAG, "Reusing warm GATT connection for $bleName")
+            session.client
+        } else {
+            session.client.close()
+            sessionMutex.withLock {
+                _connectedBottles.value = warmSessions.keys.toSet()
+            }
+            null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun parkWarmClient(bleName: String, client: BottleGattClient) {
+        if (!client.isConnected) {
+            client.close()
+            return
+        }
+        val session = WarmSession(client)
+        val previous = sessionMutex.withLock {
+            val prev = warmSessions.put(bleName, session)
+            _connectedBottles.value = warmSessions.keys.toSet()
+            prev
+        }
+        previous?.let {
+            it.idleCloseJob?.cancel()
+            it.disconnectWatchJob?.cancel()
+            it.client.close()
+        }
+
+        // Release immediately if the cap disconnects on its own while parked.
+        session.disconnectWatchJob = appScope.launch(Dispatchers.IO) {
+            client.awaitDisconnect()
+            evictSessionIfSame(bleName, session, reason = "peer disconnected")
+        }
+
+        // Close after idle timeout if no foreground activity reuses the link.
+        session.idleCloseJob = appScope.launch(Dispatchers.IO) {
+            delay(FOREGROUND_KEEP_ALIVE)
+            evictSessionIfSame(bleName, session, reason = "idle timeout ($FOREGROUND_KEEP_ALIVE)")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun evictSessionIfSame(bleName: String, target: WarmSession, reason: String) {
+        val removed = sessionMutex.withLock {
+            if (warmSessions[bleName] === target) {
+                warmSessions.remove(bleName)
+                _connectedBottles.value = warmSessions.keys.toSet()
+                true
+            } else {
+                false
+            }
+        }
+        if (removed) {
+            target.idleCloseJob?.cancel()
+            target.disconnectWatchJob?.cancel()
+            target.client.close()
+            Log.d(TAG, "Closed warm GATT session for $bleName ($reason)")
+        }
+    }
 
     @SuppressLint("MissingPermission")
     private suspend fun performBottleSync(
@@ -212,7 +329,7 @@ class BottleSyncCoordinator(
             return SyncOutcome.BluetoothDisabled
         }
 
-        val currentBottle = bottleDao.getByName(bleName)
+        val initialBottle = bottleDao.getByName(bleName)
             ?: BottleEntity(
                 bleName = bleName,
                 serialHex = LarqDeviceIdentity.decodeSerialHex(bleName),
@@ -220,87 +337,62 @@ class BottleSyncCoordinator(
             )
 
         return try {
-            val targetDevice: BluetoothDevice
-            val scanned: ScannedBottle?
+            var warmClient = takeWarmClient(bleName)
+            var bleResult: BleSyncData? = null
 
-            if (knownDevice != null) {
-                targetDevice = knownDevice
-                scanned = null
-            } else {
-                setStage(bleName, BottleSyncStage.Scanning)
-                scanned = if (isBackground) {
-                    bleScanner.findBottleBackground(bleName)
-                } else {
-                    bleScanner.findBottle(
-                        targetBleName = bleName,
-                        timeout = scanTimeout,
-                        profile = ScanProfile.LOW_LATENCY,
+            // Fast path: reuse an already-connected warm GATT session if available.
+            if (warmClient != null) {
+                try {
+                    bleResult = executeBleExchange(
+                        bleName = bleName,
+                        baseBottle = initialBottle,
+                        client = warmClient,
+                        keepAliveAfter = !isBackground,
                     )
+                } catch (disconnected: BleException.Disconnected) {
+                    Log.i(TAG, "Warm session dropped mid-sync for $bleName (${disconnected.message}); reconnecting")
+                    warmClient.close()
+                    warmClient = null
                 }
-                if (scanned == null) {
-                    setStage(bleName, BottleSyncStage.Failed("Bottle not found nearby", isTransient = true))
-                    return SyncOutcome.NotFound
-                }
-                targetDevice = scanned.device
             }
 
-            setStage(bleName, BottleSyncStage.Connecting)
-            var updatedBottle = currentBottle.copy(
-                lastMacAddress = targetDevice.address,
-                lastSeenEpochSec = Instant.now().epochSecond,
-            )
-            var fetchedLogs = 0
-
-            // Guaranteed disconnect + close immediately after BLE phase finishes,
-            // before Health Connect sync begins.
-            BottleGattClient.connect(appContext, targetDevice).use { client ->
-                setStage(bleName, BottleSyncStage.ReadingInfo)
-
-                val battery = client.readBatteryPercent()
-                val firmware = client.readFirmwareRevision()
-                val serial = client.readSerialNumber() ?: updatedBottle.serialHex
-                val tofSettings = client.getTofSettings()
-                val tofState = client.getTofState()
-
-                val detectedSizeMl = tofSettings?.bottleSizeInMilliliter
-                    ?.takeIf { it > 0 }
-                    ?: updatedBottle.bottleSizeMl
-
-                updatedBottle = updatedBottle.copy(
-                    serialHex = serial,
-                    batteryPercent = battery ?: updatedBottle.batteryPercent,
-                    firmwareRevision = firmware ?: updatedBottle.firmwareRevision,
-                    bottleSizeMl = detectedSizeMl,
-                    lastDistanceMm = tofState?.distanceInMillimeter ?: updatedBottle.lastDistanceMm,
-                    lastSeenEpochSec = Instant.now().epochSecond,
-                )
-                bottleDao.upsert(updatedBottle)
-
-                val latestTimestamp = tofLogDao.getLatestTimestamp(bleName) ?: 0L
-                setStage(bleName, BottleSyncStage.DownloadingLogs(0))
-
-                var streamedCount = 0
-                fetchedLogs = client.fetchTofLogs(fromTimestamp = latestTimestamp) { batch ->
-                    val entities = batch.map { item ->
-                        TofLogEntry(
-                            bottleName = bleName,
-                            timestamp = item.timestamp,
-                            triggerType = item.triggerType,
-                            distanceInMillimeter = item.distanceInMillimeter,
-                            kcps = item.kcps,
-                            uvLedTempInOhm = item.uvLedTempInOhm,
+            // Standard path: scan (if needed) and open a fresh GATT connection.
+            if (bleResult == null) {
+                val targetDevice: BluetoothDevice = if (knownDevice != null) {
+                    knownDevice
+                } else {
+                    setStage(bleName, BottleSyncStage.Scanning)
+                    val scanned: ScannedBottle? = if (isBackground) {
+                        bleScanner.findBottleBackground(bleName)
+                    } else {
+                        bleScanner.findBottle(
+                            targetBleName = bleName,
+                            timeout = scanTimeout,
+                            profile = ScanProfile.LOW_LATENCY,
                         )
                     }
-                    tofLogDao.insertAll(entities)
-                    streamedCount += entities.size
-                    setStage(bleName, BottleSyncStage.DownloadingLogs(streamedCount))
+                    if (scanned == null) {
+                        setStage(bleName, BottleSyncStage.Failed("Bottle not found nearby", isTransient = true))
+                        return SyncOutcome.NotFound
+                    }
+                    scanned.device
                 }
+
+                setStage(bleName, BottleSyncStage.Connecting)
+                val freshClient = BottleGattClient.connect(appContext, targetDevice)
+                _connectedBottles.update { it + bleName }
+                bleResult = executeBleExchange(
+                    bleName = bleName,
+                    baseBottle = initialBottle,
+                    client = freshClient,
+                    keepAliveAfter = !isBackground,
+                )
             }
 
-            // Recompute sips & sync to Health Connect after BLE link is closed.
+            // Recompute sips & sync to Health Connect.
             setStage(bleName, BottleSyncStage.SyncingHealthConnect)
             val allLogs = tofLogDao.getAllForBottle(bleName)
-            val algo = TofAlgorithm.forBottleSize(updatedBottle.bottleSizeMl)
+            val algo = TofAlgorithm.forBottleSize(bleResult.bottle.bottleSizeMl)
             val sips = algo.processLogs(allLogs)
             val healthResult = healthConnectSyncer.syncBottleSips(
                 bottleName = bleName,
@@ -309,9 +401,9 @@ class BottleSyncCoordinator(
             )
 
             val nowSec = Instant.now().epochSecond
-            val lastDist = allLogs.lastOrNull()?.distanceInMillimeter ?: updatedBottle.lastDistanceMm
+            val lastDist = allLogs.lastOrNull()?.distanceInMillimeter ?: bleResult.bottle.lastDistanceMm
             bottleDao.upsert(
-                updatedBottle.copy(
+                bleResult.bottle.copy(
                     lastDistanceMm = lastDist,
                     lastSyncedEpochSec = nowSec,
                 )
@@ -320,13 +412,21 @@ class BottleSyncCoordinator(
             setStage(
                 bleName,
                 BottleSyncStage.Done(
-                    fetchedLogs = fetchedLogs,
+                    fetchedLogs = bleResult.fetchedTofLogs,
+                    fetchedDebugLogs = bleResult.fetchedDebugLogs,
                     healthSyncResult = healthResult,
                     completedAtEpochSec = nowSec,
                 ),
             )
-            Log.i(TAG, "Sync finished for $bleName: fetchedLogs=$fetchedLogs health=$healthResult")
-            SyncOutcome.Success(fetchedLogs = fetchedLogs, healthSyncResult = healthResult)
+            Log.i(
+                TAG,
+                "Sync finished for $bleName: tof=${bleResult.fetchedTofLogs} debug=${bleResult.fetchedDebugLogs} health=$healthResult keepAlive=${!isBackground}"
+            )
+            SyncOutcome.Success(
+                fetchedLogs = bleResult.fetchedTofLogs,
+                fetchedDebugLogs = bleResult.fetchedDebugLogs,
+                healthSyncResult = healthResult,
+            )
         } catch (ce: CancellationException) {
             setStage(bleName, BottleSyncStage.Idle)
             throw ce
@@ -335,12 +435,10 @@ class BottleSyncCoordinator(
             val msg = be.message ?: be.javaClass.simpleName
             Log.w(TAG, "BLE sync failed for $bleName: $msg")
             setStage(bleName, BottleSyncStage.Failed(msg, isTransient))
-            if (be is BleException.BluetoothDisabled) {
-                SyncOutcome.BluetoothDisabled
-            } else if (be is BleException.MissingPermission) {
-                SyncOutcome.MissingPermissions
-            } else {
-                SyncOutcome.Failed(msg, isTransient)
+            when (be) {
+                is BleException.BluetoothDisabled -> SyncOutcome.BluetoothDisabled
+                is BleException.MissingPermission -> SyncOutcome.MissingPermissions
+                else -> SyncOutcome.Failed(msg, isTransient)
             }
         } catch (t: Throwable) {
             val msg = t.message ?: t.javaClass.simpleName
@@ -348,6 +446,136 @@ class BottleSyncCoordinator(
             setStage(bleName, BottleSyncStage.Failed(msg, isTransient = true))
             SyncOutcome.Failed(msg, isTransient = true)
         }
+    }
+
+    private data class BleSyncData(
+        val bottle: BottleEntity,
+        val fetchedTofLogs: Int,
+        val fetchedDebugLogs: Int,
+    )
+
+    @SuppressLint("MissingPermission")
+    private suspend fun executeBleExchange(
+        bleName: String,
+        baseBottle: BottleEntity,
+        client: BottleGattClient,
+        keepAliveAfter: Boolean,
+    ): BleSyncData {
+        var keepOpen = false
+        try {
+            setStage(bleName, BottleSyncStage.ReadingInfo)
+
+            val battery = client.readBatteryPercent()
+            val firmware = client.readFirmwareRevision()
+            val serial = client.readSerialNumber() ?: baseBottle.serialHex
+            val tofSettings = client.getTofSettings()
+            val tofState = client.getTofState()
+
+            val detectedSizeMl = tofSettings?.bottleSizeInMilliliter
+                ?.takeIf { it > 0 }
+                ?: baseBottle.bottleSizeMl
+
+            val updatedBottle = baseBottle.copy(
+                lastMacAddress = client.deviceAddress,
+                serialHex = serial,
+                batteryPercent = battery ?: baseBottle.batteryPercent,
+                firmwareRevision = firmware ?: baseBottle.firmwareRevision,
+                bottleSizeMl = detectedSizeMl,
+                lastDistanceMm = tofState?.distanceInMillimeter ?: baseBottle.lastDistanceMm,
+                lastSeenEpochSec = Instant.now().epochSecond,
+            )
+            bottleDao.upsert(updatedBottle)
+
+            // 1) Incremental ToF logs (hydration)
+            val latestTofTimestamp = tofLogDao.getLatestTimestamp(bleName) ?: 0L
+            setStage(bleName, BottleSyncStage.DownloadingLogs(0))
+
+            var streamedTofCount = 0
+            val fetchedTof = client.fetchTofLogs(fromTimestamp = latestTofTimestamp) { batch ->
+                val entities = batch.map { item ->
+                    TofLogEntry(
+                        bottleName = bleName,
+                        timestamp = item.timestamp,
+                        triggerType = item.triggerType,
+                        distanceInMillimeter = item.distanceInMillimeter,
+                        kcps = item.kcps,
+                        uvLedTempInOhm = item.uvLedTempInOhm,
+                    )
+                }
+                tofLogDao.insertAll(entities)
+                streamedTofCount += entities.size
+                setStage(bleName, BottleSyncStage.DownloadingLogs(streamedTofCount))
+            }
+
+            // 2) Incremental cap debug logs (State, UV Activations, Faults, Activation ADC, Charging ADC)
+            val fetchedDebug = syncDebugLogs(bleName, client)
+
+            if (keepAliveAfter && client.isConnected) {
+                keepOpen = true
+                parkWarmClient(bleName, client)
+            }
+
+            return BleSyncData(
+                bottle = updatedBottle,
+                fetchedTofLogs = fetchedTof,
+                fetchedDebugLogs = fetchedDebug,
+            )
+        } finally {
+            if (!keepOpen) {
+                client.close()
+                sessionMutex.withLock {
+                    _connectedBottles.value = warmSessions.keys.toSet()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun syncDebugLogs(bleName: String, client: BottleGattClient): Int {
+        var total = 0
+        setStage(bleName, BottleSyncStage.DownloadingDebugLogs(0))
+
+        suspend fun fetchStream(category: DebugLogCategory, block: suspend (Long) -> Int) {
+            val cursor = debugLogDao.getLatestTimestamp(bleName, category) ?: 0L
+            try {
+                total += block(cursor)
+                setStage(bleName, BottleSyncStage.DownloadingDebugLogs(total))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (de: BleException.Disconnected) {
+                throw de
+            } catch (t: Throwable) {
+                Log.w(TAG, "Debug stream $category skipped/failed for $bleName: ${t.message}")
+            }
+        }
+
+        fetchStream(DebugLogCategory.STATE) { cursor ->
+            client.fetchStateLogs(fromTimestamp = cursor) { batch ->
+                debugLogDao.insertAll(batch.map { formatStateLog(bleName, it) })
+            }
+        }
+        fetchStream(DebugLogCategory.ACTIVATION) { cursor ->
+            client.fetchActivationLogs(fromTimestamp = cursor) { batch ->
+                debugLogDao.insertAll(batch.map { formatActivationLog(bleName, it) })
+            }
+        }
+        fetchStream(DebugLogCategory.FAULT) { cursor ->
+            client.fetchFaultLogs(fromTimestamp = cursor) { batch ->
+                debugLogDao.insertAll(batch.map { formatFaultLog(bleName, it) })
+            }
+        }
+        fetchStream(DebugLogCategory.ADC_ACTIVATION) { cursor ->
+            client.fetchActivationAdcLogs(fromTimestamp = cursor) { batch ->
+                debugLogDao.insertAll(batch.map { formatAdcLog(bleName, DebugLogCategory.ADC_ACTIVATION, it) })
+            }
+        }
+        fetchStream(DebugLogCategory.ADC_CHARGING) { cursor ->
+            client.fetchChargingAdcLogs(fromTimestamp = cursor) { batch ->
+                debugLogDao.insertAll(batch.map { formatAdcLog(bleName, DebugLogCategory.ADC_CHARGING, it) })
+            }
+        }
+
+        return total
     }
 
     private fun startCompanionPresenceObservation(associationId: Int) {
@@ -382,5 +610,66 @@ class BottleSyncCoordinator(
 
     companion object {
         private const val TAG = "BottleSyncCoordinator"
+        val FOREGROUND_KEEP_ALIVE: Duration = 90.seconds
+
+        internal fun formatStateLog(bleName: String, log: CapStateLog): DebugLogEntry =
+            DebugLogEntry(
+                bottleName = bleName,
+                category = DebugLogCategory.STATE,
+                timestamp = log.timestamp,
+                summary = "hall=${flag(log.hall)} bottle=${flag(log.bottleDetection)} sip=${flag(log.sipDetection)} als=${flag(log.ambientLight)}",
+                details = String.format(
+                    Locale.US,
+                    "capBottle=%.1f capSip=%.1f als=%.1f",
+                    log.bottleDetectionCapacitorValue,
+                    log.sipDetectionCapacitorSensorValue,
+                    log.ambientLightSensorValue,
+                ),
+            )
+
+        internal fun formatActivationLog(bleName: String, log: CapActivationLog): DebugLogEntry =
+            DebugLogEntry(
+                bottleName = bleName,
+                category = DebugLogCategory.ACTIVATION,
+                timestamp = log.timestamp,
+                summary = "${log.mode.name.removePrefix("UV_ACTIVATION_")} • SoC ${log.batterySocInPercentage}%",
+                details = "",
+            )
+
+        internal fun formatFaultLog(bleName: String, log: CapFaultLog): DebugLogEntry =
+            DebugLogEntry(
+                bottleName = bleName,
+                category = DebugLogCategory.FAULT,
+                timestamp = log.timestamp,
+                summary = log.type.name.removePrefix("TYPE_"),
+                details = "",
+            )
+
+        internal fun formatAdcLog(
+            bleName: String,
+            category: DebugLogCategory,
+            log: CapAdcLog,
+        ): DebugLogEntry =
+            DebugLogEntry(
+                bottleName = bleName,
+                category = category,
+                timestamp = log.timestamp,
+                summary = String.format(
+                    Locale.US,
+                    "bat=%.2fV uv=%.2fV %.0fmA",
+                    log.batteryInVolt,
+                    log.uvLedInVolt,
+                    log.uvLedCurrentInMilliamps,
+                ),
+                details = String.format(
+                    Locale.US,
+                    "batT=%.0fΩ uvT=%.0fΩ pcbT=%.0fΩ",
+                    log.batteryTempInOhm,
+                    log.uvLedTempInOhm,
+                    log.cPcbTempInOhm,
+                ),
+            )
+
+        private fun flag(value: Boolean): String = if (value) "1" else "0"
     }
 }

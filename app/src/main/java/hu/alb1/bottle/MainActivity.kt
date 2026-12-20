@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             val pagedLogs = viewModel.pagedLogs.collectAsLazyPagingItems()
+            val pagedDebugLogs = viewModel.pagedDebugLogs.collectAsLazyPagingItems()
 
             LifecycleStartEffect(Unit) {
                 viewModel.onForegroundStarted()
@@ -75,6 +76,7 @@ class MainActivity : ComponentActivity() {
                 BottleScreen(
                     uiState = uiState,
                     pagedLogs = pagedLogs,
+                    pagedDebugLogs = pagedDebugLogs,
                     onRequestBlePermissions = ::requestBlePermissions,
                     onRequestHealthPermissions = ::requestHealthPermissions,
                     onLaunchCompanionPicker = ::launchCompanionAssociation,
@@ -82,7 +84,9 @@ class MainActivity : ComponentActivity() {
                     onStopDiscoveryScan = viewModel::stopDiscoveryScan,
                     onPairScannedBottle = viewModel::pairScannedBottle,
                     onSelectBottle = viewModel::selectBottle,
+                    onSelectDebugCategory = viewModel::selectDebugCategory,
                     onSyncBottle = viewModel::syncBottle,
+                    onDisconnectBottle = viewModel::disconnectBottle,
                     onSyncHealthConnectOnly = viewModel::syncHealthConnectOnly,
                     onUnpairBottle = viewModel::unpairBottle,
                 )

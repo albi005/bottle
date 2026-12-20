@@ -1,7 +1,15 @@
 package hu.alb1.bottle
 
 import hu.alb1.bottle.ble.LarqDeviceIdentity
+import hu.alb1.bottle.data.DebugLogCategory
 import hu.alb1.bottle.health.HealthConnectSyncer
+import hu.alb1.bottle.proto.CapActivationLog
+import hu.alb1.bottle.proto.CapAdcLog
+import hu.alb1.bottle.proto.CapEnumFaultType
+import hu.alb1.bottle.proto.CapEnumUvActivationMode
+import hu.alb1.bottle.proto.CapFaultLog
+import hu.alb1.bottle.proto.CapStateLog
+import hu.alb1.bottle.sync.BottleSyncCoordinator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -51,5 +59,60 @@ class LarqDeviceIdentityAndHealthTest {
 
         // Sip at exactly now -> startTime + 1s (Health Connect requires endTime > startTime)
         assertEquals(now.plusSeconds(1), HealthConnectSyncer.computeEndTime(now, now))
+    }
+
+    @Test
+    fun `debug log formatters produce readable entries for all cap log types`() {
+        val stateEntry = BottleSyncCoordinator.formatStateLog(
+            "LARQ_0jMdSZS8blV",
+            CapStateLog(
+                timestamp = 1000L,
+                hall = true,
+                bottleDetection = true,
+                ambientLight = false,
+                sipDetection = true,
+                bottleDetectionCapacitorValue = 12.5f,
+                ambientLightSensorValue = 3.0f,
+                sipDetectionCapacitorSensorValue = 4.2f,
+            ),
+        )
+        assertEquals(DebugLogCategory.STATE, stateEntry.category)
+        assertEquals("hall=1 bottle=1 sip=1 als=0", stateEntry.summary)
+        assertTrue(stateEntry.details.contains("capBottle=12.5"))
+
+        val uvEntry = BottleSyncCoordinator.formatActivationLog(
+            "LARQ_0jMdSZS8blV",
+            CapActivationLog(
+                timestamp = 1001L,
+                mode = CapEnumUvActivationMode.UV_ACTIVATION_STANDARD,
+                batterySocInPercentage = 84,
+            ),
+        )
+        assertEquals(DebugLogCategory.ACTIVATION, uvEntry.category)
+        assertEquals("STANDARD • SoC 84%", uvEntry.summary)
+
+        val faultEntry = BottleSyncCoordinator.formatFaultLog(
+            "LARQ_0jMdSZS8blV",
+            CapFaultLog(timestamp = 1002L, type = CapEnumFaultType.TYPE_UV_OVERTEMP),
+        )
+        assertEquals(DebugLogCategory.FAULT, faultEntry.category)
+        assertEquals("UV_OVERTEMP", faultEntry.summary)
+
+        val adcEntry = BottleSyncCoordinator.formatAdcLog(
+            "LARQ_0jMdSZS8blV",
+            DebugLogCategory.ADC_CHARGING,
+            CapAdcLog(
+                timestamp = 1003L,
+                batteryInVolt = 4.12f,
+                batteryTempInOhm = 10000f,
+                uvLedInVolt = 0f,
+                uvLedCurrentInMilliamps = 0f,
+                uvLedTempInOhm = 10200f,
+                cPcbTempInOhm = 9800f,
+            ),
+        )
+        assertEquals(DebugLogCategory.ADC_CHARGING, adcEntry.category)
+        assertTrue(adcEntry.summary.contains("bat=4.12V"))
+        assertTrue(adcEntry.details.contains("pcbT=9800Ω"))
     }
 }

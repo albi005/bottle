@@ -20,16 +20,36 @@ import hu.alb1.bottle.proto.CapEnumTofTriggerType
 import kotlinx.coroutines.flow.Flow
 
 @Database(
-    entities = [BottleEntity::class, TofLogEntry::class],
-    version = 2,
+    entities = [BottleEntity::class, TofLogEntry::class, DebugLogEntry::class],
+    version = 3,
     exportSchema = false,
 )
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun bottleDao(): BottleDao
     abstract fun tofLogDao(): TofLogDao
+    abstract fun debugLogDao(): DebugLogDao
 
     companion object {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `debug_log` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `bottle_name` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `timestamp` INTEGER NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `details` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_debug_log_bottle_name_category_timestamp` ON `debug_log` (`bottle_name`, `category`, `timestamp`)"
+                )
+            }
+        }
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("DROP TABLE IF EXISTS User")
@@ -89,6 +109,21 @@ class Converters {
     @TypeConverter
     fun toTriggerType(value: Int): CapEnumTofTriggerType =
         CapEnumTofTriggerType.fromValue(value) ?: CapEnumTofTriggerType.TYPE_REQUEST
+
+    @TypeConverter
+    fun fromDebugCategory(value: DebugLogCategory): String = value.name
+
+    @TypeConverter
+    fun toDebugCategory(value: String): DebugLogCategory =
+        runCatching { DebugLogCategory.valueOf(value) }.getOrDefault(DebugLogCategory.STATE)
+}
+
+enum class DebugLogCategory(val label: String) {
+    STATE("State"),
+    ACTIVATION("UV"),
+    FAULT("Fault"),
+    ADC_ACTIVATION("ADC UV"),
+    ADC_CHARGING("ADC Chg"),
 }
 
 @Entity(tableName = "bottles")
@@ -179,5 +214,41 @@ interface TofLogDao {
     suspend fun claimUnassignedLogs(bottleName: String)
 
     @Query("DELETE FROM tof_log WHERE bottle_name = :bottleName")
+    suspend fun deleteForBottle(bottleName: String)
+}
+
+@Entity(
+    tableName = "debug_log",
+    indices = [
+        Index(value = ["bottle_name", "category", "timestamp"], unique = true),
+    ],
+)
+data class DebugLogEntry(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    @ColumnInfo(name = "bottle_name") val bottleName: String,
+    @ColumnInfo(name = "category") val category: DebugLogCategory,
+    @ColumnInfo(name = "timestamp") val timestamp: Long,
+    @ColumnInfo(name = "summary") val summary: String,
+    @ColumnInfo(name = "details") val details: String = "",
+)
+
+@Dao
+interface DebugLogDao {
+    @Query("SELECT MAX(timestamp) FROM debug_log WHERE bottle_name = :bottleName AND category = :category")
+    suspend fun getLatestTimestamp(bottleName: String, category: DebugLogCategory): Long?
+
+    @Query("SELECT COUNT(*) FROM debug_log WHERE bottle_name = :bottleName")
+    fun observeCountForBottle(bottleName: String): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAll(entries: List<DebugLogEntry>)
+
+    @Query("SELECT * FROM debug_log WHERE bottle_name = :bottleName ORDER BY timestamp DESC, id DESC")
+    fun getPagedAllForBottle(bottleName: String): PagingSource<Int, DebugLogEntry>
+
+    @Query("SELECT * FROM debug_log WHERE bottle_name = :bottleName AND category = :category ORDER BY timestamp DESC, id DESC")
+    fun getPagedByCategory(bottleName: String, category: DebugLogCategory): PagingSource<Int, DebugLogEntry>
+
+    @Query("DELETE FROM debug_log WHERE bottle_name = :bottleName")
     suspend fun deleteForBottle(bottleName: String)
 }

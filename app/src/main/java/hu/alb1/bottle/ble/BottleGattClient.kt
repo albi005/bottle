@@ -16,20 +16,34 @@ import androidx.annotation.RequiresPermission
 import com.squareup.wire.AnyMessage
 import com.squareup.wire.Message
 import com.squareup.wire.ProtoAdapter
+import hu.alb1.bottle.proto.CapActivationLog
+import hu.alb1.bottle.proto.CapAdcLog
 import hu.alb1.bottle.proto.CapBleRequest
 import hu.alb1.bottle.proto.CapBleResponse
 import hu.alb1.bottle.proto.CapEnumLogQuerySearchAlgo
 import hu.alb1.bottle.proto.CapEnumResponseCode
+import hu.alb1.bottle.proto.CapFaultLog
 import hu.alb1.bottle.proto.CapLogQuery
+import hu.alb1.bottle.proto.CapStateLog
 import hu.alb1.bottle.proto.CapTofLog
 import hu.alb1.bottle.proto.CapTofSettings
 import hu.alb1.bottle.proto.CapTofState
+import hu.alb1.bottle.proto.RequestGetActivationCapAdcLog
+import hu.alb1.bottle.proto.RequestGetCapActivationLog
+import hu.alb1.bottle.proto.RequestGetCapFaultLog
+import hu.alb1.bottle.proto.RequestGetCapStateLog
 import hu.alb1.bottle.proto.RequestGetCapTofLog
 import hu.alb1.bottle.proto.RequestGetCapTofSettings
 import hu.alb1.bottle.proto.RequestGetCapTofState
+import hu.alb1.bottle.proto.RequestGetChargingCapAdcLog
+import hu.alb1.bottle.proto.ResponseGetActivationCapAdcLog
+import hu.alb1.bottle.proto.ResponseGetCapActivationLog
+import hu.alb1.bottle.proto.ResponseGetCapFaultLog
+import hu.alb1.bottle.proto.ResponseGetCapStateLog
 import hu.alb1.bottle.proto.ResponseGetCapTofLog
 import hu.alb1.bottle.proto.ResponseGetCapTofSettings
 import hu.alb1.bottle.proto.ResponseGetCapTofState
+import hu.alb1.bottle.proto.ResponseGetChargingCapAdcLog
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +93,11 @@ class BottleGattClient private constructor(
     private val requestIdCounter = AtomicInteger(1)
 
     val connectionState: StateFlow<GattConnectionState> = callback.connectionState.asStateFlow()
+    val deviceAddress: String get() = gatt.device.address
+    val isConnected: Boolean
+        get() = !closed.get() && callback.connectionState.value == GattConnectionState.CONNECTED
+
+    suspend fun awaitDisconnect(): GattStatus = callback.disconnectEvent.await()
 
     private lateinit var rxChar: BluetoothGattCharacteristic
     private lateinit var txChar: BluetoothGattCharacteristic
@@ -317,33 +336,36 @@ class BottleGattClient private constructor(
     }.getOrNull()
 
     /**
-     * Incrementally fetches all ToF log entries newer than [fromTimestamp] (non-inclusive),
-     * streaming each page to [onBatch] as soon as it arrives.
-     *
+     * Generic cursor-based incremental log fetcher for all `CapLogQuery`-backed cap endpoints.
      * Guards against non-advancing firmware timestamps to prevent infinite loops.
      */
     @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-    suspend fun fetchTofLogs(
+    private suspend fun <Req : Message<Req, *>, Resp : Message<Resp, *>, Item> fetchPaginatedLogs(
+        label: String,
         fromTimestamp: Long,
-        batchSize: Int = DEFAULT_LOG_BATCH_SIZE,
-        onBatch: suspend (List<CapTofLog>) -> Unit,
+        batchSize: Int,
+        buildRequest: (CapLogQuery) -> Req,
+        responseAdapter: ProtoAdapter<Resp>,
+        extractItems: (Resp) -> List<Item>,
+        extractTimestamp: (Item) -> Long,
+        onBatch: suspend (List<Item>) -> Unit,
     ): Int {
         var cursor = fromTimestamp
         var totalFetched = 0
 
         while (true) {
             val response = rpc(
-                request = RequestGetCapTofLog(
-                    query = CapLogQuery(
+                request = buildRequest(
+                    CapLogQuery(
                         fromTimestamp = cursor,
                         limit = batchSize,
                         algo = CapEnumLogQuerySearchAlgo.SEARCH_ALGO_TIMESTAMP,
                     )
                 ),
-                responseAdapter = ResponseGetCapTofLog.ADAPTER,
+                responseAdapter = responseAdapter,
             )
 
-            val items = response.items
+            val items = extractItems(response)
             if (items.isEmpty()) break
 
             onBatch(items)
@@ -351,9 +373,9 @@ class BottleGattClient private constructor(
 
             if (items.size < batchSize) break
 
-            val nextCursor = items.maxOf { it.timestamp }
+            val nextCursor = items.maxOf(extractTimestamp)
             if (nextCursor <= cursor) {
-                Log.w(TAG, "ToF log cursor did not advance ($nextCursor <= $cursor); stopping pagination")
+                Log.w(TAG, "$label cursor did not advance ($nextCursor <= $cursor); stopping pagination")
                 break
             }
             cursor = nextCursor
@@ -361,6 +383,102 @@ class BottleGattClient private constructor(
 
         return totalFetched
     }
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun fetchTofLogs(
+        fromTimestamp: Long,
+        batchSize: Int = DEFAULT_TOF_BATCH_SIZE,
+        onBatch: suspend (List<CapTofLog>) -> Unit,
+    ): Int = fetchPaginatedLogs(
+        label = "TofLog",
+        fromTimestamp = fromTimestamp,
+        batchSize = batchSize,
+        buildRequest = ::RequestGetCapTofLog,
+        responseAdapter = ResponseGetCapTofLog.ADAPTER,
+        extractItems = { it.items },
+        extractTimestamp = { it.timestamp },
+        onBatch = onBatch,
+    )
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun fetchStateLogs(
+        fromTimestamp: Long,
+        batchSize: Int = DEFAULT_STATE_BATCH_SIZE,
+        onBatch: suspend (List<CapStateLog>) -> Unit,
+    ): Int = fetchPaginatedLogs(
+        label = "StateLog",
+        fromTimestamp = fromTimestamp,
+        batchSize = batchSize,
+        buildRequest = ::RequestGetCapStateLog,
+        responseAdapter = ResponseGetCapStateLog.ADAPTER,
+        extractItems = { it.items },
+        extractTimestamp = { it.timestamp },
+        onBatch = onBatch,
+    )
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun fetchActivationLogs(
+        fromTimestamp: Long,
+        batchSize: Int = DEFAULT_ACTIVATION_BATCH_SIZE,
+        onBatch: suspend (List<CapActivationLog>) -> Unit,
+    ): Int = fetchPaginatedLogs(
+        label = "ActivationLog",
+        fromTimestamp = fromTimestamp,
+        batchSize = batchSize,
+        buildRequest = ::RequestGetCapActivationLog,
+        responseAdapter = ResponseGetCapActivationLog.ADAPTER,
+        extractItems = { it.items },
+        extractTimestamp = { it.timestamp },
+        onBatch = onBatch,
+    )
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun fetchFaultLogs(
+        fromTimestamp: Long,
+        batchSize: Int = DEFAULT_FAULT_BATCH_SIZE,
+        onBatch: suspend (List<CapFaultLog>) -> Unit,
+    ): Int = fetchPaginatedLogs(
+        label = "FaultLog",
+        fromTimestamp = fromTimestamp,
+        batchSize = batchSize,
+        buildRequest = ::RequestGetCapFaultLog,
+        responseAdapter = ResponseGetCapFaultLog.ADAPTER,
+        extractItems = { it.items },
+        extractTimestamp = { it.timestamp },
+        onBatch = onBatch,
+    )
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun fetchActivationAdcLogs(
+        fromTimestamp: Long,
+        batchSize: Int = DEFAULT_ADC_BATCH_SIZE,
+        onBatch: suspend (List<CapAdcLog>) -> Unit,
+    ): Int = fetchPaginatedLogs(
+        label = "ActivationAdcLog",
+        fromTimestamp = fromTimestamp,
+        batchSize = batchSize,
+        buildRequest = ::RequestGetActivationCapAdcLog,
+        responseAdapter = ResponseGetActivationCapAdcLog.ADAPTER,
+        extractItems = { it.items },
+        extractTimestamp = { it.timestamp },
+        onBatch = onBatch,
+    )
+
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    suspend fun fetchChargingAdcLogs(
+        fromTimestamp: Long,
+        batchSize: Int = DEFAULT_ADC_BATCH_SIZE,
+        onBatch: suspend (List<CapAdcLog>) -> Unit,
+    ): Int = fetchPaginatedLogs(
+        label = "ChargingAdcLog",
+        fromTimestamp = fromTimestamp,
+        batchSize = batchSize,
+        buildRequest = ::RequestGetChargingCapAdcLog,
+        responseAdapter = ResponseGetChargingCapAdcLog.ADAPTER,
+        extractItems = { it.items },
+        extractTimestamp = { it.timestamp },
+        onBatch = onBatch,
+    )
 
     private fun ensureConnected() {
         if (closed.get() || callback.connectionState.value != GattConnectionState.CONNECTED) {
@@ -529,7 +647,11 @@ class BottleGattClient private constructor(
     companion object {
         private const val TAG = "BottleGattClient"
         private const val TARGET_MTU = 247
-        const val DEFAULT_LOG_BATCH_SIZE = 6
+        const val DEFAULT_TOF_BATCH_SIZE = 6
+        const val DEFAULT_STATE_BATCH_SIZE = 4
+        const val DEFAULT_ACTIVATION_BATCH_SIZE = 6
+        const val DEFAULT_FAULT_BATCH_SIZE = 8
+        const val DEFAULT_ADC_BATCH_SIZE = 3
         private val CONNECT_TIMEOUT = 15.seconds
         private val GATT_OP_TIMEOUT = 8.seconds
         private val RPC_TIMEOUT = 6.seconds

@@ -16,6 +16,8 @@ import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.ble.ScanProfile
 import hu.alb1.bottle.ble.ScannedBottle
 import hu.alb1.bottle.data.BottleEntity
+import hu.alb1.bottle.data.DebugLogCategory
+import hu.alb1.bottle.data.DebugLogEntry
 import hu.alb1.bottle.data.TofLogEntry
 import hu.alb1.bottle.domain.Sip
 import hu.alb1.bottle.domain.TofAlgorithm
@@ -29,7 +31,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
@@ -40,7 +41,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlin.math.roundToInt
@@ -58,6 +58,7 @@ data class BottleDashboardStats(
     val estimatedCurrentMl: Int? = null,
     val recentSips: List<Sip> = emptyList(),
     val totalLogCount: Int = 0,
+    val totalDebugLogCount: Int = 0,
 )
 
 data class MainUiState(
@@ -71,8 +72,10 @@ data class MainUiState(
     ),
     val pairedBottles: List<BottleEntity> = emptyList(),
     val selectedBottleName: String? = null,
+    val connectedBottles: Set<String> = emptySet(),
     val syncStages: Map<String, BottleSyncStage> = emptyMap(),
     val stats: BottleDashboardStats = BottleDashboardStats(),
+    val selectedDebugCategory: DebugLogCategory? = null,
     val discovery: DiscoveryUiState = DiscoveryUiState(),
 ) {
     val selectedBottle: BottleEntity?
@@ -96,6 +99,7 @@ class MainViewModel(
         )
     )
     private val selectedBottleName = MutableStateFlow<String?>(null)
+    private val selectedDebugCategory = MutableStateFlow<DebugLogCategory?>(null)
     private val discoveryState = MutableStateFlow(DiscoveryUiState())
 
     private var discoveryJob: Job? = null
@@ -114,9 +118,12 @@ class MainViewModel(
             if (bottle == null) {
                 flowOf(BottleDashboardStats())
             } else {
-                container.database.tofLogDao().observeAllForBottle(bottle.bleName)
-                    .map { logs -> computeStats(bottle, logs) }
-                    .flowOn(Dispatchers.Default)
+                combine(
+                    container.database.tofLogDao().observeAllForBottle(bottle.bleName),
+                    container.database.debugLogDao().observeCountForBottle(bottle.bleName),
+                ) { logs, debugCount ->
+                    computeStats(bottle, logs, debugCount)
+                }.flowOn(Dispatchers.Default)
             }
         }
 
@@ -139,6 +146,28 @@ class MainViewModel(
             }
             .cachedIn(viewModelScope)
 
+    val pagedDebugLogs: Flow<PagingData<DebugLogEntry>> =
+        combine(activeBottleFlow.map { it?.bleName }, selectedDebugCategory) { bleName, category ->
+            bleName to category
+        }.flatMapLatest { (bleName, category) ->
+            if (bleName == null) {
+                flowOf(PagingData.empty())
+            } else {
+                Pager(
+                    config = PagingConfig(
+                        pageSize = 50,
+                        enablePlaceholders = false,
+                    ),
+                ) {
+                    if (category == null) {
+                        container.database.debugLogDao().getPagedAllForBottle(bleName)
+                    } else {
+                        container.database.debugLogDao().getPagedByCategory(bleName, category)
+                    }
+                }.flow
+            }
+        }.cachedIn(viewModelScope)
+
     private val permissionsSummaryFlow = combine(
         blePermissionState,
         bluetoothEnabledState,
@@ -150,12 +179,14 @@ class MainViewModel(
     private val bottleStateFlow = combine(
         pairedBottlesFlow,
         selectedBottleName,
+        container.syncCoordinator.connectedBottles,
         container.syncCoordinator.syncStages,
         dashboardStatsFlow,
-    ) { bottles, selected, stages, stats ->
+    ) { bottles, selected, connected, stages, stats ->
         BottleSlice(
             pairedBottles = bottles,
             selectedBottleName = selected ?: bottles.firstOrNull()?.bleName,
+            connectedBottles = connected,
             syncStages = stages,
             stats = stats,
         )
@@ -164,16 +195,19 @@ class MainViewModel(
     val uiState: StateFlow<MainUiState> = combine(
         permissionsSummaryFlow,
         bottleStateFlow,
+        selectedDebugCategory,
         discoveryState,
-    ) { (blePerms, btEnabled, healthPerms), bottleSlice, discovery ->
+    ) { (blePerms, btEnabled, healthPerms), bottleSlice, debugCategory, discovery ->
         MainUiState(
             hasBlePermissions = blePerms,
             isBluetoothEnabled = btEnabled,
             healthPermissions = healthPerms,
             pairedBottles = bottleSlice.pairedBottles,
             selectedBottleName = bottleSlice.selectedBottleName,
+            connectedBottles = bottleSlice.connectedBottles,
             syncStages = bottleSlice.syncStages,
             stats = bottleSlice.stats,
+            selectedDebugCategory = debugCategory,
             discovery = discovery,
         )
     }.stateIn(
@@ -188,6 +222,7 @@ class MainViewModel(
     private data class BottleSlice(
         val pairedBottles: List<BottleEntity>,
         val selectedBottleName: String?,
+        val connectedBottles: Set<String>,
         val syncStages: Map<String, BottleSyncStage>,
         val stats: BottleDashboardStats,
     )
@@ -227,6 +262,10 @@ class MainViewModel(
 
     fun selectBottle(bleName: String) {
         selectedBottleName.value = bleName
+    }
+
+    fun selectDebugCategory(category: DebugLogCategory?) {
+        selectedDebugCategory.value = category
     }
 
     @SuppressLint("MissingPermission")
@@ -324,6 +363,12 @@ class MainViewModel(
         }
     }
 
+    fun disconnectBottle(bleName: String) {
+        viewModelScope.launch {
+            container.syncCoordinator.disconnectBottle(bleName)
+        }
+    }
+
     fun syncBottle(bleName: String) {
         refreshSystemState()
         viewModelScope.launch {
@@ -337,7 +382,11 @@ class MainViewModel(
         }
     }
 
-    private fun computeStats(bottle: BottleEntity, logs: List<TofLogEntry>): BottleDashboardStats {
+    private fun computeStats(
+        bottle: BottleEntity,
+        logs: List<TofLogEntry>,
+        debugCount: Int,
+    ): BottleDashboardStats {
         val algo = TofAlgorithm.forBottleSize(bottle.bottleSizeMl)
         val sips = algo.processLogs(logs)
 
@@ -358,6 +407,7 @@ class MainViewModel(
             estimatedCurrentMl = estimatedCurrentMl,
             recentSips = sips.asReversed().take(50),
             totalLogCount = logs.size,
+            totalDebugLogCount = debugCount,
         )
     }
 
