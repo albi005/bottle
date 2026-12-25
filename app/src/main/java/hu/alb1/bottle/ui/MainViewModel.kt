@@ -11,6 +11,8 @@ import androidx.paging.PagingConfig
 import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import hu.alb1.bottle.AppContainer
+import hu.alb1.bottle.ble.AdvLogScanMode
+import hu.alb1.bottle.ble.AdvLoggerState
 import hu.alb1.bottle.ble.BleException
 import hu.alb1.bottle.ble.CapSensorSnapshot
 import hu.alb1.bottle.ble.CapSettingsSnapshot
@@ -99,6 +101,7 @@ data class MainUiState(
     val controlStatus: Map<String, String> = emptyMap(),
     val bleActivity: Map<String, String> = emptyMap(),
     val negotiatedMtus: Map<String, Int> = emptyMap(),
+    val advLogger: AdvLoggerState = AdvLoggerState(),
     val stats: BottleDashboardStats = BottleDashboardStats(),
     val selectedDebugCategory: DebugLogCategory? = null,
     val discovery: DiscoveryUiState = DiscoveryUiState(),
@@ -234,8 +237,9 @@ class MainViewModel(
     private val bleLiveSliceFlow = combine(
         container.syncCoordinator.bleActivity,
         container.syncCoordinator.negotiatedMtus,
-    ) { activity, mtus ->
-        activity to mtus
+        container.bleAdvLogger.state,
+    ) { activity, mtus, advLogger ->
+        BleLiveSlice(activity, mtus, advLogger)
     }
 
     val uiState: StateFlow<MainUiState> = combine(
@@ -244,7 +248,7 @@ class MainViewModel(
         controlSliceFlow,
         bleLiveSliceFlow,
         discoveryState,
-    ) { sys, bottle, ctrl, (bleAct, mtus), discovery ->
+    ) { sys, bottle, ctrl, bleLive, discovery ->
         MainUiState(
             hasBlePermissions = sys.blePerms,
             isBluetoothEnabled = sys.btEnabled,
@@ -258,8 +262,9 @@ class MainViewModel(
             capSettings = ctrl.capSettings,
             capSensors = ctrl.capSensors,
             controlStatus = ctrl.controlStatus,
-            bleActivity = bleAct,
-            negotiatedMtus = mtus,
+            bleActivity = bleLive.activity,
+            negotiatedMtus = bleLive.mtus,
+            advLogger = bleLive.advLogger,
             stats = bottle.stats,
             selectedDebugCategory = ctrl.debugCat,
             discovery = discovery,
@@ -272,7 +277,14 @@ class MainViewModel(
             hasBlePermissions = container.syncCoordinator.hasBlePermissions(),
             isBluetoothEnabled = container.bleScanner.isBluetoothEnabled(),
             preferences = container.appPreferences.state.value,
+            advLogger = container.bleAdvLogger.state.value,
         ),
+    )
+
+    private data class BleLiveSlice(
+        val activity: Map<String, String>,
+        val mtus: Map<String, Int>,
+        val advLogger: AdvLoggerState,
     )
 
     private data class SystemSlice(
@@ -343,6 +355,17 @@ class MainViewModel(
 
     fun selectDebugCategory(category: DebugLogCategory?) {
         selectedDebugCategory.value = category
+    }
+
+    fun setAdvLoggerMode(mode: AdvLogScanMode) {
+        container.bleAdvLogger.setScanMode(mode)
+    }
+
+    fun clearAdvLog() {
+        viewModelScope.launch {
+            container.bleAdvLogger.clearLog()
+            transientBanner.value = "BLE advertisement log cleared"
+        }
     }
 
     fun setDailyGoalMl(goalMl: Int) {

@@ -1,6 +1,8 @@
 package hu.alb1.bottle
 
+import hu.alb1.bottle.ble.AdvLogPacket
 import hu.alb1.bottle.ble.BackgroundBleScanManager
+import hu.alb1.bottle.ble.BleAdvLogger
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.data.BottleEntity
 import hu.alb1.bottle.data.DebugLogCategory
@@ -166,5 +168,40 @@ class LarqDeviceIdentityAndHealthTest {
         assertFalse(BlePresenceReceiver.isQuietHour(7))
         assertFalse(BlePresenceReceiver.isQuietHour(14))
         assertFalse(BlePresenceReceiver.isQuietHour(22))
+    }
+
+    @Test
+    fun `trimBleAdvBytes strips trailing zero padding from 62-byte Android scan record`() {
+        // Real LARQ 36-byte ADV_IND + SCAN_RSP packet padded to 62 bytes with 0x00
+        val larqHex = "0319000002010603030a1811094c4152515f306a4d64535a5338626c5606ff5900434150"
+        val raw = larqHex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        assertEquals(36, raw.size)
+        val padded = raw.copyOf(62)
+
+        val trimmed = BleAdvLogger.trimBleAdvBytes(padded)
+        assertEquals(36, trimmed.size)
+        assertEquals(larqHex, trimmed.joinToString("") { "%02x".format(it) })
+
+        val csv = BleAdvLogger.formatCsvRow(
+            AdvLogPacket(
+                seq = 1L,
+                epochMs = 1_798_000_000_123L,
+                timestampNanos = 99_000_000_000L,
+                deltaMs = 1520L,
+                bleName = "LARQ_0jMdSZS8blV",
+                macAddress = "47:1A:7C:1C:79:7E",
+                rssi = -58,
+                txPower = 127,
+                isConnectable = true,
+                dataStatus = 0,
+                primaryPhy = 1,
+                rawHex = larqHex,
+                differsFromBaseline = false,
+            )
+        )
+        assertEquals(
+            "1798000000123,99000000000,1520,LARQ_0jMdSZS8blV,47:1A:7C:1C:79:7E,-58,127,1,0,1,$larqHex",
+            csv,
+        )
     }
 }

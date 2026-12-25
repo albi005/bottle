@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothManager
 import androidx.core.content.getSystemService
 import androidx.room.Room
 import hu.alb1.bottle.ble.BackgroundBleScanManager
+import hu.alb1.bottle.ble.BleAdvLogger
 import hu.alb1.bottle.ble.BleScanner
 import hu.alb1.bottle.data.AppDatabase
 import hu.alb1.bottle.data.AppPreferences
@@ -32,6 +33,12 @@ class AppContainer(application: Application) {
     private val bluetoothManager: BluetoothManager? = application.getSystemService<BluetoothManager>()
 
     val bleScanner: BleScanner = BleScanner(bluetoothManager = bluetoothManager)
+
+    val bleAdvLogger: BleAdvLogger = BleAdvLogger(
+        appContext = application.applicationContext,
+        appScope = appScope,
+        bluetoothManager = bluetoothManager,
+    )
 
     val backgroundBleScanManager: BackgroundBleScanManager = BackgroundBleScanManager(
         appContext = application.applicationContext,

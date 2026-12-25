@@ -64,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
 import hu.alb1.bottle.R
+import hu.alb1.bottle.ble.AdvLogScanMode
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.ble.ScannedBottle
 import hu.alb1.bottle.data.DebugLogCategory
@@ -125,6 +126,10 @@ fun BottleScreen(
     onSetInstantBgScan: (Boolean) -> Unit,
     onSetBgSyncIntervalMinutes: (Int) -> Unit,
     onSetQuietHoursEnabled: (Boolean) -> Unit,
+    onSetAdvLoggerEnabled: (String?, Boolean) -> Unit,
+    onSetAdvLoggerMode: (String?, AdvLogScanMode) -> Unit,
+    onClearAdvLog: () -> Unit,
+    onShareAdvLog: () -> Unit,
 ) {
     var showAddSheet by rememberSaveable { mutableStateOf(false) }
     var showBleInspector by rememberSaveable { mutableStateOf(false) }
@@ -158,6 +163,7 @@ fun BottleScreen(
         controlStatus = selectedControlStatus,
         isWarmConnected = isWarmConnected,
         isBgScanRegistered = uiState.isBgScanRegistered,
+        isAdvLoggerRunning = uiState.advLogger.isRunning,
         hasPairedBottle = selectedBottle != null,
     )
 
@@ -308,12 +314,17 @@ fun BottleScreen(
                         totalDebugCount = uiState.stats.totalDebugLogCount,
                         selectedDebugCategory = uiState.selectedDebugCategory,
                         sensorSnapshot = selectedCapSensors,
+                        advLogger = uiState.advLogger,
                         canSyncBle = canSyncBle,
                         busy = busy,
                         pagedLogs = pagedLogs,
                         pagedDebugLogs = pagedDebugLogs,
                         onSelectDebugCategory = onSelectDebugCategory,
                         onReadLiveSensors = { onReadLiveSensors(selectedBottle.bleName) },
+                        onSetAdvLoggerEnabled = { enabled -> onSetAdvLoggerEnabled(selectedBottle.bleName, enabled) },
+                        onSetAdvLoggerMode = { mode -> onSetAdvLoggerMode(selectedBottle.bleName, mode) },
+                        onClearAdvLog = onClearAdvLog,
+                        onShareAdvLog = onShareAdvLog,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -405,8 +416,17 @@ fun BottleScreen(
                         fontFamily = FontFamily.Monospace,
                     )
                     uiState.preferences.lastBackgroundWakeEpochSec?.let { wakeSec ->
+                        val statusSuffix = uiState.preferences.lastBackgroundWakeStatus?.let { " ($it)" } ?: ""
                         Text(
-                            "Last BG Wake: ${formatFullTime(wakeSec)}",
+                            "Last BG Wake: ${formatFullTime(wakeSec)}$statusSuffix",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    if (uiState.advLogger.isRunning || uiState.advLogger.packetCount > 0) {
+                        val adv = uiState.advLogger
+                        Text(
+                            "Ad Logger: ${if (adv.isRunning) "ON (${adv.scanMode.label})" else "OFF"} • ${adv.packetCount} pkts • ${adv.uniquePayloadCount} payloads",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                         )
@@ -467,6 +487,7 @@ private fun resolveTopBarBleStatus(
     controlStatus: String?,
     isWarmConnected: Boolean,
     isBgScanRegistered: Boolean,
+    isAdvLoggerRunning: Boolean,
     hasPairedBottle: Boolean,
 ): TopBarBleStatus = when {
     !hasBlePermissions -> TopBarBleStatus("No BLE Perm", BlePillTone.ERROR, false, R.drawable.ms_bluetooth_disabled)
@@ -482,6 +503,7 @@ private fun resolveTopBarBleStatus(
     stage is BottleSyncStage.SyncingHealthConnect -> TopBarBleStatus("Syncing HC…", BlePillTone.ACTIVE, true, R.drawable.ms_favorite)
     isWarmConnected -> TopBarBleStatus("Connected", BlePillTone.CONNECTED, false, R.drawable.ms_bluetooth_connected)
     stage is BottleSyncStage.Failed -> TopBarBleStatus("BLE Error", BlePillTone.ERROR, false, R.drawable.ms_warning)
+    isAdvLoggerRunning -> TopBarBleStatus("Logging Ads", BlePillTone.ACTIVE, false, R.drawable.ms_bluetooth_searching)
     hasPairedBottle && isBgScanRegistered -> TopBarBleStatus("BG Armed", BlePillTone.IDLE, false, R.drawable.ms_bluetooth_searching)
     else -> TopBarBleStatus("Idle", BlePillTone.IDLE, false, R.drawable.ms_bluetooth)
 }

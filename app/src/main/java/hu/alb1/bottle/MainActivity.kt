@@ -3,7 +3,9 @@ package hu.alb1.bottle
 import android.Manifest
 import android.companion.AssociationInfo
 import android.companion.CompanionDeviceManager
+import android.content.Intent
 import android.content.IntentSender
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -13,11 +15,15 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.content.getSystemService
 import androidx.health.connect.client.PermissionController
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.collectAsLazyPagingItems
+import hu.alb1.bottle.ble.AdvLogScanMode
+import hu.alb1.bottle.ble.BleAdvLoggerService
 import hu.alb1.bottle.ble.BleScanner
 import hu.alb1.bottle.health.HealthConnectSyncer
 import hu.alb1.bottle.ui.BottleScreen
@@ -35,6 +41,17 @@ class MainActivity : ComponentActivity() {
             viewModel.refreshSystemState()
             if (viewModel.uiState.value.hasBlePermissions) {
                 viewModel.onForegroundStarted()
+            }
+        }
+
+    private var pendingAdvLoggerStart: Pair<String?, AdvLogScanMode>? = null
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            val pending = pendingAdvLoggerStart
+            pendingAdvLoggerStart = null
+            if (pending != null) {
+                BleAdvLoggerService.start(this, pending.first, pending.second)
             }
         }
 
@@ -102,6 +119,10 @@ class MainActivity : ComponentActivity() {
                     onSetInstantBgScan = viewModel::setInstantBackgroundScanEnabled,
                     onSetBgSyncIntervalMinutes = viewModel::setBackgroundSyncIntervalMinutes,
                     onSetQuietHoursEnabled = viewModel::setQuietHoursEnabled,
+                    onSetAdvLoggerEnabled = ::setAdvLoggerEnabled,
+                    onSetAdvLoggerMode = ::setAdvLoggerMode,
+                    onClearAdvLog = viewModel::clearAdvLog,
+                    onShareAdvLog = ::shareAdvLogCsv,
                 )
             }
         }
@@ -125,6 +146,48 @@ class MainActivity : ComponentActivity() {
             healthPermissionsLauncher.launch(HealthConnectSyncer.ALL_PERMISSIONS)
         }.onFailure { err ->
             Log.w(TAG, "Failed to launch Health Connect permission dialog: ${err.message}")
+        }
+    }
+
+    private fun setAdvLoggerEnabled(bottleName: String?, enabled: Boolean) {
+        if (!enabled) {
+            BleAdvLoggerService.stop(this)
+            return
+        }
+        val mode = viewModel.uiState.value.advLogger.scanMode
+        val hasNotifPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasNotifPerm) {
+            BleAdvLoggerService.start(this, bottleName, mode)
+        } else {
+            pendingAdvLoggerStart = bottleName to mode
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun setAdvLoggerMode(bottleName: String?, mode: AdvLogScanMode) {
+        viewModel.setAdvLoggerMode(mode)
+        if (viewModel.uiState.value.advLogger.isRunning) {
+            BleAdvLoggerService.start(this, bottleName, mode)
+        }
+    }
+
+    private fun shareAdvLogCsv() {
+        val file = (application as BottleApplication).container.bleAdvLogger.logFile
+        if (!file.exists() || file.length() == 0L) return
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "LARQ BLE Advertisement Log")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(sendIntent, "Export BLE Ad Log CSV"))
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to share BLE ad log CSV: ${err.message}")
         }
     }
 

@@ -5,10 +5,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -20,11 +22,14 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -39,23 +44,34 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
 import hu.alb1.bottle.R
+import hu.alb1.bottle.ble.AdvLogPacket
+import hu.alb1.bottle.ble.AdvLogScanMode
+import hu.alb1.bottle.ble.AdvLoggerState
 import hu.alb1.bottle.ble.CapSensorSnapshot
 import hu.alb1.bottle.data.DebugLogCategory
 import hu.alb1.bottle.data.DebugLogEntry
 import hu.alb1.bottle.data.TofLogEntry
 import hu.alb1.bottle.domain.TofAlgorithm
 import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private val MILLIS_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
 
 private enum class LogSubTab(val label: String) {
     TOF("ToF"),
     DEBUG("Debug"),
+    ADS("Ads"),
 }
 
 @Composable
@@ -65,12 +81,17 @@ fun LogsTab(
     totalDebugCount: Int,
     selectedDebugCategory: DebugLogCategory?,
     sensorSnapshot: CapSensorSnapshot?,
+    advLogger: AdvLoggerState,
     canSyncBle: Boolean,
     busy: Boolean,
     pagedLogs: LazyPagingItems<TofLogEntry>,
     pagedDebugLogs: LazyPagingItems<DebugLogEntry>,
     onSelectDebugCategory: (DebugLogCategory?) -> Unit,
     onReadLiveSensors: () -> Unit,
+    onSetAdvLoggerEnabled: (Boolean) -> Unit,
+    onSetAdvLoggerMode: (AdvLogScanMode) -> Unit,
+    onClearAdvLog: () -> Unit,
+    onShareAdvLog: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var subTab by rememberSaveable { mutableStateOf(LogSubTab.TOF) }
@@ -79,11 +100,13 @@ fun LogsTab(
         modifier = modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        LiveSensorsCard(
-            snapshot = sensorSnapshot,
-            enabled = canSyncBle && !busy,
-            onReadSensors = onReadLiveSensors,
-        )
+        if (subTab != LogSubTab.ADS) {
+            LiveSensorsCard(
+                snapshot = sensorSnapshot,
+                enabled = canSyncBle && !busy,
+                onReadSensors = onReadLiveSensors,
+            )
+        }
 
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
             LogSubTab.entries.forEachIndexed { index, tab ->
@@ -95,8 +118,12 @@ fun LogsTab(
                         count = LogSubTab.entries.size,
                     ),
                     label = {
-                        val count = if (tab == LogSubTab.TOF) totalTofCount else totalDebugCount
-                        Text("${tab.label} ($count)")
+                        val count = when (tab) {
+                            LogSubTab.TOF -> totalTofCount.toLong()
+                            LogSubTab.DEBUG -> totalDebugCount.toLong()
+                            LogSubTab.ADS -> advLogger.packetCount
+                        }
+                        Text("${tab.label} ($count)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     },
                 )
             }
@@ -113,6 +140,16 @@ fun LogsTab(
                 selectedCategory = selectedDebugCategory,
                 onSelectCategory = onSelectDebugCategory,
                 lazyPagingItems = pagedDebugLogs,
+                modifier = Modifier.weight(1f),
+            )
+
+            LogSubTab.ADS -> BleAdvLoggerPane(
+                state = advLogger,
+                canScanBle = canSyncBle,
+                onToggleEnabled = onSetAdvLoggerEnabled,
+                onSelectMode = onSetAdvLoggerMode,
+                onClear = onClearAdvLog,
+                onShare = onShareAdvLog,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -393,5 +430,206 @@ private fun DebugLogPagedList(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BleAdvLoggerPane(
+    state: AdvLoggerState,
+    canScanBle: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onSelectMode: (AdvLogScanMode) -> Unit,
+    onClear: () -> Unit,
+    onShare: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ms_bluetooth_searching),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                "BLE Ad Logger",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Text(
+                            "Logs every advertisement to ble_adv_log.csv (runs with screen off).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = state.isRunning,
+                        onCheckedChange = onToggleEnabled,
+                        enabled = canScanBle || state.isRunning,
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AdvLogScanMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = state.scanMode == mode,
+                            onClick = { onSelectMode(mode) },
+                            label = { Text(mode.label) },
+                        )
+                    }
+                }
+
+                val sizeKb = state.fileSizeBytes / 1024.0
+                val deltaStr = state.lastDeltaMs?.let { "${it}ms" } ?: "—"
+                val rssiStr = state.lastRssi?.let { "${it}dBm" } ?: "—"
+                Text(
+                    String.format(
+                        Locale.US,
+                        "Pkts: %d • Payloads: %d • MACs: %d • Δt: %s • RSSI: %s • %.1f KB",
+                        state.packetCount,
+                        state.uniquePayloadCount,
+                        state.uniqueMacCount,
+                        deltaStr,
+                        rssiStr,
+                        sizeKb,
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                state.lastError?.let { err ->
+                    Text(
+                        err,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onShare,
+                        enabled = state.fileSizeBytes > 0L,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Text("Share CSV", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        onClick = onClear,
+                        enabled = state.packetCount > 0L || state.fileSizeBytes > 0L,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ms_delete),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Clear", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+        }
+
+        if (state.recentPackets.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    if (state.isRunning) {
+                        "Listening for advertisements…"
+                    } else if (state.packetCount > 0L) {
+                        "${state.packetCount} packet(s) saved in ble_adv_log.csv. Toggle on to capture live."
+                    } else {
+                        "Toggle on before taking a few sips, then pull ble_adv_log.csv + bottle.db."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(
+                    items = state.recentPackets,
+                    key = { it.seq },
+                ) { pkt ->
+                    AdvPacketRow(pkt)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AdvPacketRow(pkt: AdvLogPacket) {
+    val timeStr = remember(pkt.epochMs) {
+        Instant.ofEpochMilli(pkt.epochMs).atZone(ZoneId.systemDefault()).format(MILLIS_TIME_FORMATTER)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                "$timeStr  ${pkt.deltaMs?.let { "+${it}ms" } ?: "start"}",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+            )
+            Text(
+                "${pkt.rssi} dBm • ${pkt.macAddress.takeLast(8)}",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                if (pkt.differsFromBaseline) "CHANGED" else "${pkt.rawHex.length / 2}B",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (pkt.differsFromBaseline) FontWeight.Bold else FontWeight.Normal,
+                color = if (pkt.differsFromBaseline) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+        }
+        if (pkt.differsFromBaseline) {
+            Text(
+                pkt.rawHex,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
     }
 }
