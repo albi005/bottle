@@ -12,6 +12,7 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import hu.alb1.bottle.AppContainer
 import hu.alb1.bottle.ble.AdvLogScanMode
+import hu.alb1.bottle.ble.AdvLogScanType
 import hu.alb1.bottle.ble.AdvLoggerState
 import hu.alb1.bottle.ble.BleException
 import hu.alb1.bottle.ble.CapSensorSnapshot
@@ -359,6 +360,10 @@ class MainViewModel(
 
     fun setAdvLoggerMode(mode: AdvLogScanMode) {
         container.bleAdvLogger.setScanMode(mode)
+    }
+
+    fun setAdvLoggerScanType(scanType: AdvLogScanType) {
+        container.bleAdvLogger.setScanType(scanType)
     }
 
     fun clearAdvLog() {

@@ -52,6 +52,7 @@ import androidx.paging.compose.itemKey
 import hu.alb1.bottle.R
 import hu.alb1.bottle.ble.AdvLogPacket
 import hu.alb1.bottle.ble.AdvLogScanMode
+import hu.alb1.bottle.ble.AdvLogScanType
 import hu.alb1.bottle.ble.AdvLoggerState
 import hu.alb1.bottle.ble.CapSensorSnapshot
 import hu.alb1.bottle.data.DebugLogCategory
@@ -90,6 +91,7 @@ fun LogsTab(
     onReadLiveSensors: () -> Unit,
     onSetAdvLoggerEnabled: (Boolean) -> Unit,
     onSetAdvLoggerMode: (AdvLogScanMode) -> Unit,
+    onSetAdvLoggerScanType: (AdvLogScanType) -> Unit,
     onClearAdvLog: () -> Unit,
     onShareAdvLog: () -> Unit,
     modifier: Modifier = Modifier,
@@ -148,6 +150,7 @@ fun LogsTab(
                 canScanBle = canSyncBle,
                 onToggleEnabled = onSetAdvLoggerEnabled,
                 onSelectMode = onSetAdvLoggerMode,
+                onSelectScanType = onSetAdvLoggerScanType,
                 onClear = onClearAdvLog,
                 onShare = onShareAdvLog,
                 modifier = Modifier.weight(1f),
@@ -439,6 +442,7 @@ private fun BleAdvLoggerPane(
     canScanBle: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onSelectMode: (AdvLogScanMode) -> Unit,
+    onSelectScanType: (AdvLogScanType) -> Unit,
     onClear: () -> Unit,
     onShare: () -> Unit,
     modifier: Modifier = Modifier,
@@ -487,12 +491,19 @@ private fun BleAdvLoggerPane(
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AdvLogScanMode.entries.forEach { mode ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(AdvLogScanMode.entries) { mode ->
                         FilterChip(
                             selected = state.scanMode == mode,
                             onClick = { onSelectMode(mode) },
                             label = { Text(mode.label) },
+                        )
+                    }
+                    items(AdvLogScanType.entries) { type ->
+                        FilterChip(
+                            selected = state.scanType == type,
+                            onClick = { onSelectScanType(type) },
+                            label = { Text(type.label) },
                         )
                     }
                 }

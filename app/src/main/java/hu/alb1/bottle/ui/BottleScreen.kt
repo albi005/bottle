@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
 import hu.alb1.bottle.R
 import hu.alb1.bottle.ble.AdvLogScanMode
+import hu.alb1.bottle.ble.AdvLogScanType
 import hu.alb1.bottle.ble.LarqDeviceIdentity
 import hu.alb1.bottle.ble.ScannedBottle
 import hu.alb1.bottle.data.DebugLogCategory
@@ -128,6 +129,7 @@ fun BottleScreen(
     onSetQuietHoursEnabled: (Boolean) -> Unit,
     onSetAdvLoggerEnabled: (String?, Boolean) -> Unit,
     onSetAdvLoggerMode: (String?, AdvLogScanMode) -> Unit,
+    onSetAdvLoggerScanType: (String?, AdvLogScanType) -> Unit,
     onClearAdvLog: () -> Unit,
     onShareAdvLog: () -> Unit,
 ) {
@@ -323,6 +325,7 @@ fun BottleScreen(
                         onReadLiveSensors = { onReadLiveSensors(selectedBottle.bleName) },
                         onSetAdvLoggerEnabled = { enabled -> onSetAdvLoggerEnabled(selectedBottle.bleName, enabled) },
                         onSetAdvLoggerMode = { mode -> onSetAdvLoggerMode(selectedBottle.bleName, mode) },
+                        onSetAdvLoggerScanType = { type -> onSetAdvLoggerScanType(selectedBottle.bleName, type) },
                         onClearAdvLog = onClearAdvLog,
                         onShareAdvLog = onShareAdvLog,
                         modifier = Modifier.weight(1f),
@@ -426,7 +429,7 @@ fun BottleScreen(
                     if (uiState.advLogger.isRunning || uiState.advLogger.packetCount > 0) {
                         val adv = uiState.advLogger
                         Text(
-                            "Ad Logger: ${if (adv.isRunning) "ON (${adv.scanMode.label})" else "OFF"} • ${adv.packetCount} pkts • ${adv.uniquePayloadCount} payloads",
+                            "Ad Logger: ${if (adv.isRunning) "ON (${adv.scanMode.label}, ${adv.scanType.label})" else "OFF"} • ${adv.packetCount} pkts • ${adv.uniquePayloadCount} payloads",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                         )

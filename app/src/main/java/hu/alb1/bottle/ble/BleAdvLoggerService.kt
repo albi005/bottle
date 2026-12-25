@@ -52,11 +52,14 @@ class BleAdvLoggerService : Service() {
             else -> {
                 val targetName = intent?.getStringExtra(EXTRA_BOTTLE_NAME)
                 val modeName = intent?.getStringExtra(EXTRA_SCAN_MODE)
+                val typeName = intent?.getStringExtra(EXTRA_SCAN_TYPE)
                 val mode = AdvLogScanMode.entries.firstOrNull { it.name == modeName }
                     ?: app.container.bleAdvLogger.state.value.scanMode
+                val scanType = AdvLogScanType.entries.firstOrNull { it.name == typeName }
+                    ?: app.container.bleAdvLogger.state.value.scanType
 
                 ensureChannel()
-                val notification = buildNotification(targetName, mode)
+                val notification = buildNotification(targetName, mode, scanType)
                 try {
                     ServiceCompat.startForeground(
                         this,
@@ -71,7 +74,7 @@ class BleAdvLoggerService : Service() {
                 }
 
                 serviceScope.launch {
-                    app.container.bleAdvLogger.start(targetName, mode)
+                    app.container.bleAdvLogger.start(targetName, mode, scanType)
                 }
                 return START_STICKY
             }
@@ -102,7 +105,11 @@ class BleAdvLoggerService : Service() {
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(targetName: String?, mode: AdvLogScanMode): Notification {
+    private fun buildNotification(
+        targetName: String?,
+        mode: AdvLogScanMode,
+        scanType: AdvLogScanType,
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -123,7 +130,7 @@ class BleAdvLoggerService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ms_bluetooth_searching)
             .setContentTitle("Logging BLE ads ($targetLabel)")
-            .setContentText("${mode.label} • saving to ble_adv_log.csv")
+            .setContentText("${mode.label} • ${scanType.label} • ble_adv_log.csv")
             .setOngoing(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -140,12 +147,14 @@ class BleAdvLoggerService : Service() {
         const val ACTION_STOP = "hu.alb1.bottle.action.STOP_ADV_LOGGER"
         const val EXTRA_BOTTLE_NAME = "bottle_name"
         const val EXTRA_SCAN_MODE = "scan_mode"
+        const val EXTRA_SCAN_TYPE = "scan_type"
 
-        fun start(context: Context, bottleName: String?, mode: AdvLogScanMode) {
+        fun start(context: Context, bottleName: String?, mode: AdvLogScanMode, scanType: AdvLogScanType) {
             val intent = Intent(context, BleAdvLoggerService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_BOTTLE_NAME, bottleName)
                 putExtra(EXTRA_SCAN_MODE, mode.name)
+                putExtra(EXTRA_SCAN_TYPE, scanType.name)
             }
             ContextCompat.startForegroundService(context, intent)
         }

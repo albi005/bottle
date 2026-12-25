@@ -23,6 +23,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.collectAsLazyPagingItems
 import hu.alb1.bottle.ble.AdvLogScanMode
+import hu.alb1.bottle.ble.AdvLogScanType
 import hu.alb1.bottle.ble.BleAdvLoggerService
 import hu.alb1.bottle.ble.BleScanner
 import hu.alb1.bottle.health.HealthConnectSyncer
@@ -44,14 +45,14 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-    private var pendingAdvLoggerStart: Pair<String?, AdvLogScanMode>? = null
+    private var pendingAdvLoggerStart: Triple<String?, AdvLogScanMode, AdvLogScanType>? = null
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
             val pending = pendingAdvLoggerStart
             pendingAdvLoggerStart = null
             if (pending != null) {
-                BleAdvLoggerService.start(this, pending.first, pending.second)
+                BleAdvLoggerService.start(this, pending.first, pending.second, pending.third)
             }
         }
 
@@ -121,6 +122,7 @@ class MainActivity : ComponentActivity() {
                     onSetQuietHoursEnabled = viewModel::setQuietHoursEnabled,
                     onSetAdvLoggerEnabled = ::setAdvLoggerEnabled,
                     onSetAdvLoggerMode = ::setAdvLoggerMode,
+                    onSetAdvLoggerScanType = ::setAdvLoggerScanType,
                     onClearAdvLog = viewModel::clearAdvLog,
                     onShareAdvLog = ::shareAdvLogCsv,
                 )
@@ -154,23 +156,32 @@ class MainActivity : ComponentActivity() {
             BleAdvLoggerService.stop(this)
             return
         }
-        val mode = viewModel.uiState.value.advLogger.scanMode
+        val state = viewModel.uiState.value.advLogger
         val hasNotifPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
         if (hasNotifPerm) {
-            BleAdvLoggerService.start(this, bottleName, mode)
+            BleAdvLoggerService.start(this, bottleName, state.scanMode, state.scanType)
         } else {
-            pendingAdvLoggerStart = bottleName to mode
+            pendingAdvLoggerStart = Triple(bottleName, state.scanMode, state.scanType)
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
     private fun setAdvLoggerMode(bottleName: String?, mode: AdvLogScanMode) {
         viewModel.setAdvLoggerMode(mode)
-        if (viewModel.uiState.value.advLogger.isRunning) {
-            BleAdvLoggerService.start(this, bottleName, mode)
+        val state = viewModel.uiState.value.advLogger
+        if (state.isRunning) {
+            BleAdvLoggerService.start(this, bottleName, mode, state.scanType)
+        }
+    }
+
+    private fun setAdvLoggerScanType(bottleName: String?, scanType: AdvLogScanType) {
+        viewModel.setAdvLoggerScanType(scanType)
+        val state = viewModel.uiState.value.advLogger
+        if (state.isRunning) {
+            BleAdvLoggerService.start(this, bottleName, state.scanMode, scanType)
         }
     }
 

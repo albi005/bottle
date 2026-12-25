@@ -9,6 +9,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.ParcelUuid
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -40,6 +41,14 @@ enum class AdvLogScanMode(
     BALANCED("Balanced", ScanSettings.SCAN_MODE_BALANCED),
 }
 
+enum class AdvLogScanType(
+    val label: String,
+    val isPassive: Boolean,
+) {
+    PASSIVE("Passive", true),
+    ACTIVE("Active", false),
+}
+
 data class AdvLogPacket(
     val seq: Long,
     val epochMs: Long,
@@ -60,6 +69,7 @@ data class AdvLoggerState(
     val isRunning: Boolean = false,
     val targetBottleName: String? = null,
     val scanMode: AdvLogScanMode = AdvLogScanMode.LOW_LATENCY,
+    val scanType: AdvLogScanType = AdvLogScanType.PASSIVE,
     val packetCount: Long = 0L,
     val uniquePayloadCount: Int = 0,
     val uniqueMacCount: Int = 0,
@@ -99,7 +109,7 @@ class BleAdvLogger(
 
     private var seqCounter: Long = 0L
     private var lastTimestampNanos: Long? = null
-    private var baselinePayloadHex: String? = null
+    private val baselineByScanType = mutableMapOf<AdvLogScanType, String>()
     private val seenPayloads = LinkedHashSet<String>()
     private val seenMacs = LinkedHashSet<String>()
 
@@ -122,9 +132,24 @@ class BleAdvLogger(
         if (prev.scanMode == mode) return
         _state.update { it.copy(scanMode = mode) }
         if (prev.isRunning) {
-            val target = prev.targetBottleName
             appScope.launch {
-                start(target, mode)
+                start(prev.targetBottleName, mode, prev.scanType)
+            }
+        }
+    }
+
+    fun setScanType(scanType: AdvLogScanType) {
+        val prev = _state.value
+        if (prev.scanType == scanType) return
+        _state.update {
+            it.copy(
+                scanType = scanType,
+                baselinePayloadHex = baselineByScanType[scanType],
+            )
+        }
+        if (prev.isRunning) {
+            appScope.launch {
+                start(prev.targetBottleName, prev.scanMode, scanType)
             }
         }
     }
@@ -133,6 +158,7 @@ class BleAdvLogger(
     suspend fun start(
         targetBottleName: String?,
         mode: AdvLogScanMode = _state.value.scanMode,
+        scanType: AdvLogScanType = _state.value.scanType,
     ) = lifecycleMutex.withLock {
         stopLocked()
 
@@ -175,6 +201,8 @@ class BleAdvLogger(
                 isRunning = true,
                 targetBottleName = targetBottleName,
                 scanMode = mode,
+                scanType = scanType,
+                baselinePayloadHex = baselineByScanType[scanType],
                 packetCount = existingCount,
                 fileSizeBytes = if (logFile.exists()) logFile.length() else 0L,
                 lastError = null,
@@ -184,7 +212,7 @@ class BleAdvLogger(
         scanLoopJob = appScope.launch(Dispatchers.Default) {
             try {
                 while (isActive) {
-                    val started = startNativeScan(targetBottleName, mode, channel)
+                    val started = startNativeScan(targetBottleName, mode, scanType, channel)
                     if (!started) {
                         delay(5_000L)
                         continue
@@ -198,7 +226,7 @@ class BleAdvLogger(
                 stopNativeScan()
             }
         }
-        Log.i(TAG, "Started BLE advertisement logger target=${targetBottleName ?: "any"} mode=$mode")
+        Log.i(TAG, "Started BLE advertisement logger target=${targetBottleName ?: "any"} mode=$mode type=$scanType")
     }
 
     suspend fun stop() = lifecycleMutex.withLock {
@@ -230,6 +258,7 @@ class BleAdvLogger(
         val wasRunning = _state.value.isRunning
         val target = _state.value.targetBottleName
         val mode = _state.value.scanMode
+        val scanType = _state.value.scanType
         if (wasRunning) {
             stopLocked()
         }
@@ -238,18 +267,17 @@ class BleAdvLogger(
         }
         seqCounter = 0L
         lastTimestampNanos = null
-        baselinePayloadHex = null
+        baselineByScanType.clear()
         seenPayloads.clear()
         seenMacs.clear()
         _state.value = AdvLoggerState(
             isRunning = false,
             targetBottleName = target,
             scanMode = mode,
+            scanType = scanType,
         )
         if (wasRunning) {
-            // Restart cleanly outside lock via coroutine? Better to keep unlocked helper;
-            // here we simply re-invoke startLocked-equivalent by launching after unlock.
-            appScope.launch { start(target, mode) }
+            appScope.launch { start(target, mode, scanType) }
         }
     }
 
@@ -257,6 +285,7 @@ class BleAdvLogger(
     private fun startNativeScan(
         targetBottleName: String?,
         mode: AdvLogScanMode,
+        scanType: AdvLogScanType,
         channel: Channel<AdvLogPacket>,
     ): Boolean {
         val adapter = bluetoothManager?.adapter
@@ -273,20 +302,25 @@ class BleAdvLogger(
         }
         val filters = listOf(filterBuilder.build())
 
-        val settings = ScanSettings.Builder()
+        val settingsBuilder = ScanSettings.Builder()
             .setScanMode(mode.androidScanMode)
             .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
             .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
             .setReportDelay(0L)
-            .build()
+        if (Build.VERSION.SDK_INT_FULL >= Build.VERSION_CODES_FULL.BAKLAVA_1) {
+            settingsBuilder.setScanType(
+                if (scanType.isPassive) ScanSettings.SCAN_TYPE_PASSIVE else ScanSettings.SCAN_TYPE_ACTIVE
+            )
+        }
+        val settings = settingsBuilder.build()
 
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {
-                if (result != null) handleResult(result, targetBottleName, channel)
+                if (result != null) handleResult(result, targetBottleName, scanType, channel)
             }
 
             override fun onBatchScanResults(results: MutableList<ScanResult>?) {
-                results?.forEach { handleResult(it, targetBottleName, channel) }
+                results?.forEach { handleResult(it, targetBottleName, scanType, channel) }
             }
 
             override fun onScanFailed(errorCode: Int) {
@@ -321,6 +355,7 @@ class BleAdvLogger(
     private fun handleResult(
         result: ScanResult,
         targetBottleName: String?,
+        scanType: AdvLogScanType,
         channel: Channel<AdvLogPacket>,
     ) {
         val device = result.device ?: return
@@ -345,10 +380,12 @@ class BleAdvLogger(
         val rawBytes = result.scanRecord?.bytes?.let(::trimBleAdvBytes) ?: ByteArray(0)
         val rawHex = rawBytes.toHexLower()
 
-        if (baselinePayloadHex == null && rawHex.isNotEmpty()) {
-            baselinePayloadHex = rawHex
+        val baseline = if (rawHex.isNotEmpty()) {
+            baselineByScanType.getOrPut(scanType) { rawHex }
+        } else {
+            baselineByScanType[scanType]
         }
-        val differs = baselinePayloadHex != null && rawHex.isNotEmpty() && rawHex != baselinePayloadHex
+        val differs = baseline != null && rawHex.isNotEmpty() && rawHex != baseline
         if (rawHex.isNotEmpty()) {
             seenPayloads.add(rawHex)
         }
@@ -384,7 +421,7 @@ class BleAdvLogger(
                 packetCount = seqCounter,
                 uniquePayloadCount = seenPayloads.size,
                 uniqueMacCount = seenMacs.size,
-                baselinePayloadHex = baselinePayloadHex,
+                baselinePayloadHex = baseline,
                 lastPacketEpochMs = nowMs,
                 lastDeltaMs = deltaMs,
                 lastRssi = result.rssi,

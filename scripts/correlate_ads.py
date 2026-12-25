@@ -205,6 +205,14 @@ def analyze(csv_path: str, db_path: str, window_before: float, window_after: flo
             f"RSSI={min(win_rssis) if win_rssis else 'n/a'}..{max(win_rssis) if win_rssis else 'n/a'} dBm | "
             f"payloads={len(win_payloads)} | macs={len(win_macs)}"
         )
+        for label, lo, hi in [("pre  [-15..0s]", -15, 0), ("post [0..+15s]", 0, 15), ("late [+15..+45s]", 15, 45)]:
+            bucket = [
+                a["dt_ms"]
+                for a in win_ads
+                if lo <= (a["epoch_s"] - ts) < hi and a["dt_ms"] is not None and 0 < a["dt_ms"] < 60_000
+            ]
+            if bucket:
+                print(f"    {label}: {summarize_intervals(bucket)}")
         for s in near_states[:5]:
             print(f"    STATE {s['ts'] - ts:+4.0f}s: {s['summary']}")
 
